@@ -1,0 +1,10 @@
+{
+  "name": "@r2os/protocol",
+  "version": "0.0.0",
+  "description": "Schemas and types for every object and API payload",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

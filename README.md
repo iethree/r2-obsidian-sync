@@ -1,23 +1,43 @@
 # r2-obsidian-sync
 
-To install dependencies:
+Syncs Obsidian vaults to a Cloudflare R2 bucket with end-to-end, post-quantum
+encryption. See [spec.md](spec.md) for the requirements and
+[docs/technical-plan.md](docs/technical-plan.md) for the design.
+
+## Layout
+
+A [Bun workspaces](https://bun.com/docs/pm/workspaces) monorepo:
+
+| Path                 | Package          | Runs in                        |
+| -------------------- | ---------------- | ------------------------------ |
+| `packages/crypto/`   | `@r2os/crypto`   | Obsidian (desktop and mobile)  |
+| `packages/protocol/` | `@r2os/protocol` | Obsidian and the Worker        |
+| `apps/worker/`       | `@r2os/worker`   | Cloudflare Workers             |
+| `apps/plugin/`       | `@r2os/plugin`   | Obsidian (desktop and mobile)  |
+| `docs/`              |                  | Design, deploy and format docs |
+
+Each package has its code in `src/` and its tests next to it as `*.test.ts`.
+
+### TypeScript configs
+
+- `tsconfig.base.json`: the shared strict compiler options.
+- `tsconfig.browser.json`: `packages/*` and `apps/plugin` extend it. It has the
+  `ESNext` and `DOM` libs and no Bun or Node types, because this code runs in
+  Obsidian's browser environment, including mobile.
+- `apps/worker/tsconfig.json` uses `@cloudflare/workers-types` instead.
+- `tsconfig.test.json`: each package's `tsconfig.test.json` extends it for its
+  `*.test.ts` files, which run under `bun test` and so get Bun's types.
+- `tsconfig.json`: has no files of its own. It references every project above,
+  and `bun check` checks each one with its own options.
+
+## Commands
+
+Run these from the repository root.
 
 ```bash
-bun install
+bun install         # install dependencies for every workspace
+bun test            # run the tests of every workspace
+bun run typecheck   # type check every project
+bun run fmt         # format the code
+bun run check       # check formatting, then type check, then test
 ```
-
-To run:
-
-```bash
-bun run index.ts
-```
-
-To type check:
-
-```bash
-bun check
-```
-
-Run `bun fmt` to format the code.
-
-This project was created using `bun init` in bun v1.4.4. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.

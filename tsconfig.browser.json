@@ -1,0 +1,9 @@
+{
+  // For code that runs inside Obsidian (desktop, iOS and Android):
+  // browser globals only, no Bun or Node types.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "types": []
+  }
+}

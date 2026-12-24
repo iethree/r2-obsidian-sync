@@ -1,0 +1,10 @@
+{
+  "name": "@r2os/plugin",
+  "version": "0.0.0",
+  "description": "Obsidian plugin: sync engine and UI",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

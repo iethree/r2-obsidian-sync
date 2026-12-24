@@ -1,10 +1,18 @@
 {
   "name": "r2-obsidian-sync",
-  "module": "index.ts",
-  "type": "module",
   "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/crypto",
+    "packages/protocol",
+    "apps/worker",
+    "apps/plugin"
+  ],
   "scripts": {
-    "typecheck": "bun check"
+    "test": "bun test",
+    "typecheck": "bun check --no-script",
+    "fmt": "bun fmt --no-script",
+    "check": "bun fmt --no-script --check && bun check --no-script && bun test"
   },
   "devDependencies": {
     "@types/bun": "latest"

@@ -11,8 +11,37 @@
         "typescript": "^7",
       },
     },
+    "apps/plugin": {
+      "name": "@r2os/plugin",
+      "version": "0.0.0",
+    },
+    "apps/worker": {
+      "name": "@r2os/worker",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@cloudflare/workers-types": "^5.20261217.1",
+      },
+    },
+    "packages/crypto": {
+      "name": "@r2os/crypto",
+      "version": "0.0.0",
+    },
+    "packages/protocol": {
+      "name": "@r2os/protocol",
+      "version": "0.0.0",
+    },
   },
   "packages": {
+    "@cloudflare/workers-types": ["@cloudflare/workers-types@5.20261217.1", "", {}, "sha512-0Mav2trcrOoKasQhMZ23WjvmwMMRGfM2obbKsn24dWEq6i/75pZHy/4qNLkqrPQZjNG1N02o3zZokwbw74Zdqg=="],
+
+    "@r2os/crypto": ["@r2os/crypto@workspace:packages/crypto"],
+
+    "@r2os/plugin": ["@r2os/plugin@workspace:apps/plugin"],
+
+    "@r2os/protocol": ["@r2os/protocol@workspace:packages/protocol"],
+
+    "@r2os/worker": ["@r2os/worker@workspace:apps/worker"],
+
     "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
 
     "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],

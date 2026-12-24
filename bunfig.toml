@@ -1,0 +1,3 @@
+[fmt]
+# Mirrored from documents kept elsewhere; leave their formatting alone.
+ignorePatterns = ["spec.md", "docs/technical-plan.md"]
