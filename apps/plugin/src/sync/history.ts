@@ -9,8 +9,8 @@
 // last one it saw.
 
 import { decryptChunk, type VaultSubkeys } from "@r2os/crypto";
-import type { Commit } from "@r2os/protocol";
-import { type ApiClient, ApiError } from "./api.ts";
+import type { CheckpointInfo, Commit } from "@r2os/protocol";
+import { type ApiClient, ApiError, type GcApiClient } from "./api.ts";
 import { decodeCheckpoint, decodeCommit, sha256Hex } from "./codec.ts";
 import { IntegrityError, ProtocolError, SyncError } from "./errors.ts";
 import type { VaultAdapter } from "./types.ts";
@@ -58,10 +58,14 @@ export class VersionUnavailableError extends SyncError {
   }
 }
 
+/** Times one refresh starts again from a checkpoint before giving up. */
+const MAX_CHECKPOINT_LOADS = 3;
+
 export interface VersionHistoryOptions {
   vaultId: string;
   keys: VaultSubkeys;
-  api: ApiClient;
+  /** Needs `listCheckpoints` to find the oldest checkpoint after a GC. */
+  api: ApiClient & Pick<GcApiClient, "listCheckpoints">;
   /** Chunk downloads in flight at once. Default 3. */
   concurrency?: number;
 }
@@ -84,7 +88,10 @@ export class VersionHistory {
   private ended: Lineage[] = [];
   /** The last seq replayed. */
   private seq = 0;
-  /** The seq history starts after: 0, or a checkpoint's if GC pruned commits. */
+  /**
+   * The seq history starts after: 0, or the oldest stored checkpoint's if GC
+   * pruned commits.
+   */
   private start = 0;
 
   constructor(options: VersionHistoryOptions) {
@@ -93,7 +100,7 @@ export class VersionHistory {
 
   /**
    * The seq history starts after. Above 0 when GC pruned the commits before
-   * it: versions older than that checkpoint are gone.
+   * it: versions older than the oldest stored checkpoint are gone.
    */
   get startSeq(): number {
     return this.start;
@@ -189,7 +196,7 @@ export class VersionHistory {
 
   private async refreshLocked(): Promise<void> {
     const { api, keys, vaultId } = this.o;
-    let fromCheckpoint = false;
+    let checkpointLoads = 0;
     let rebuilt = false;
     for (;;) {
       let page;
@@ -197,11 +204,14 @@ export class VersionHistory {
         page = await api.listCommits(vaultId, this.seq);
       } catch (e) {
         // GC pruned commits we have not seen (plan §4.4): start again from
-        // the latest checkpoint.
-        if (!(e instanceof ApiError && e.status === 410) || fromCheckpoint) {
+        // the oldest checkpoint still stored. A GC running meanwhile can
+        // prune past it, so try again a few times.
+        if (
+          !(e instanceof ApiError && e.status === 410) ||
+          ++checkpointLoads > MAX_CHECKPOINT_LOADS
+        ) {
           throw e;
         }
-        fromCheckpoint = true;
         if (!(await this.loadCheckpoint())) throw e;
         continue;
       }
@@ -226,16 +236,34 @@ export class VersionHistory {
     }
   }
 
+  /**
+   * Starts history at the oldest stored checkpoint. GC keeps every commit
+   * after it, so replaying from there shows every version GC kept; a later
+   * checkpoint would hide the ones before it. Returns false if there is no
+   * checkpoint.
+   */
   private async loadCheckpoint(): Promise<boolean> {
-    const { api, keys, vaultId } = this.o;
-    const info = await api.latestCheckpoint(vaultId);
-    if (!info) return false;
-    const checkpoint = decodeCheckpoint(
-      keys,
-      vaultId,
-      info.seq,
-      await api.getCheckpoint(vaultId, info.seq),
-    );
+    const { api, vaultId } = this.o;
+    for (let attempt = 1; ; attempt++) {
+      const info = (await api.listCheckpoints(vaultId))[0];
+      if (!info) return false;
+      let envelope: Uint8Array;
+      try {
+        envelope = await api.getCheckpoint(vaultId, info.seq);
+      } catch (e) {
+        // GC deleted it after the listing: list again.
+        const gone = e instanceof ApiError && e.status === 404;
+        if (!gone || attempt >= MAX_CHECKPOINT_LOADS) throw e;
+        continue;
+      }
+      this.startAt(info, envelope);
+      return true;
+    }
+  }
+
+  private startAt(info: CheckpointInfo, envelope: Uint8Array): void {
+    const { keys, vaultId } = this.o;
+    const checkpoint = decodeCheckpoint(keys, vaultId, info.seq, envelope);
     this.reset();
     for (const [path, f] of Object.entries(checkpoint.files)) {
       this.live.set(path, {
@@ -258,7 +286,6 @@ export class VersionHistory {
     }
     this.seq = checkpoint.seq;
     this.start = checkpoint.seq;
-    return true;
   }
 
   private apply(seq: number, commit: Commit): void {

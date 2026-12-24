@@ -6,7 +6,7 @@ import {
   type VaultSubkeys,
 } from "@r2os/crypto";
 import { bytesToBase64Url, type Checkpoint, type Commit } from "@r2os/protocol";
-import { type ApiClient, ApiError } from "./api.ts";
+import { ApiError, type GcApiClient } from "./api.ts";
 import {
   decodeCommit,
   encodeCheckpoint,
@@ -21,6 +21,7 @@ import {
   VersionHistory,
   VersionUnavailableError,
 } from "./history.ts";
+import { buildCheckpoint } from "./snapshot.ts";
 import { TestDevice } from "./testing/device.ts";
 import { FakeServer } from "./testing/fake-server.ts";
 import { ManualClock } from "./testing/manual-clock.ts";
@@ -40,7 +41,7 @@ function device(deviceId: string): Promise<TestDevice> {
   return TestDevice.create({ server, vaultId, deviceId, keys, clock });
 }
 
-function history(api: ApiClient = server.client("device-H0000")) {
+function history(api: GcApiClient = server.client("device-H0000")) {
   return new VersionHistory({ vaultId, keys, api });
 }
 
@@ -251,7 +252,7 @@ describe("listing versions", () => {
 
     // A server that pruned the commits up to the checkpoint.
     const inner = server.client("device-H0000");
-    const pruned: ApiClient = {
+    const pruned: GcApiClient = {
       ...inner,
       listCommits: async (v, after, limit) => {
         if (after < seq) {
@@ -271,8 +272,104 @@ describe("listing versions", () => {
     expect(h.startSeq).toBe(2);
   });
 
+  test("starts from the oldest stored checkpoint, so every version GC kept shows", async () => {
+    const a = await device("device-A0000");
+    await commit(a, "note.md", "v1");
+    await commit(a, "gone.md", "bye");
+    await commit(a, "note.md", "v2");
+    await a.vault.delete("gone.md");
+    await a.sync();
+    await clock.advance(60_000);
+    await commit(a, "note.md", "v3");
+    await commit(a, "note.md", "v4");
+    const api = server.client("device-H0000");
+    const checkpointAt = new Map<number, number>();
+    for (const [base, seq] of [
+      [0, 3],
+      [3, 5],
+    ] as const) {
+      const checkpoint = await buildCheckpoint(
+        { api, keys, vaultId },
+        base,
+        seq,
+      );
+      server.putCheckpoint(
+        vaultId,
+        seq,
+        encodeCheckpoint(keys, vaultId, checkpoint),
+      );
+      checkpointAt.set(seq, clock.now());
+      await clock.advance(60_000);
+    }
+    // GC prunes the commits before the first checkpoint and keeps both
+    // checkpoints.
+    await api.gc(vaultId, { chunks: [], pruneBefore: 3 }, server.adminSecret);
+    expect(server.listCheckpoints(vaultId).map((c) => c.seq)).toEqual([3, 5]);
+
+    const h = history();
+    const versions = await h.versions("note.md");
+    // Starting from checkpoint 5 would hide the commit 3 and 4 versions.
+    expect(versions.map((v) => [v.seq, v.kind])).toEqual([
+      [6, "put"],
+      [5, "put"],
+      [3, "checkpoint"],
+    ]);
+    expect(versions[2]!.ts).toBe(checkpointAt.get(3)!);
+    expect(dec(await h.content(versions[2]!))).toBe("v2");
+    expect(h.startSeq).toBe(3);
+    // A file deleted between the two checkpoints is still offered back.
+    const deleted = await h.deletedFiles();
+    expect(deleted.map((d) => [d.path, d.deletedSeq, d.last.seq])).toEqual([
+      ["gone.md", 4, 3],
+    ]);
+    expect(dec(await h.content(deleted[0]!.last))).toBe("bye");
+  });
+
+  test("lists the checkpoints again if GC deleted the oldest meanwhile", async () => {
+    const a = await device("device-A0000");
+    for (const text of ["v1", "v2", "v3", "v4"]) {
+      await commit(a, "note.md", text);
+    }
+    const inner = server.client("device-H0000");
+    for (const [base, seq] of [
+      [0, 2],
+      [2, 3],
+    ] as const) {
+      const checkpoint = await buildCheckpoint(
+        { api: inner, keys, vaultId },
+        base,
+        seq,
+      );
+      server.putCheckpoint(
+        vaultId,
+        seq,
+        encodeCheckpoint(keys, vaultId, checkpoint),
+      );
+    }
+    await inner.gc(vaultId, { chunks: [], pruneBefore: 2 }, server.adminSecret);
+    // A second GC runs between the listing and the download.
+    let raced = false;
+    const racing = {
+      ...inner,
+      listCheckpoints: async (v: string) => {
+        const list = await inner.listCheckpoints(v);
+        if (!raced) {
+          raced = true;
+          await inner.gc(v, { chunks: [], pruneBefore: 3 }, server.adminSecret);
+        }
+        return list;
+      },
+    };
+    const h = history(racing);
+    expect((await h.versions("note.md")).map((v) => [v.seq, v.kind])).toEqual([
+      [4, "put"],
+      [3, "checkpoint"],
+    ]);
+    expect(h.startSeq).toBe(3);
+  });
+
   test("a 410 without a checkpoint is passed on", async () => {
-    const pruned: ApiClient = {
+    const pruned: GcApiClient = {
       ...server.client("device-H0000"),
       listCommits: async () => {
         throw new ApiError(410, "commits_pruned", "commits were pruned");
@@ -286,7 +383,7 @@ describe("listing versions", () => {
   test("reports a version whose chunks GC deleted", async () => {
     const a = await device("device-A0000");
     await commit(a, "note.md", "one");
-    const gc: ApiClient = {
+    const gc: GcApiClient = {
       ...server.client("device-H0000"),
       getChunk: async () => {
         throw new ApiError(404, "not_found", "no such chunk");
