@@ -391,6 +391,23 @@ export class WrongRecoveryKeyError extends Error {
   }
 }
 
+/**
+ * Parses a recovery key as the user typed it (case, spaces and hyphens do not
+ * matter). Throws {@link WrongRecoveryKeyError} saying whether the text has a
+ * typo (its checksum does not match) or is not a recovery key at all.
+ */
+export function parseTypedRecoveryKey(typed: string): Uint8Array<ArrayBuffer> {
+  try {
+    return parseRecoveryKey(typed);
+  } catch (e) {
+    throw new WrongRecoveryKeyError(
+      e instanceof Error && e.message.includes("checksum")
+        ? "That recovery key has a typo (its checksum does not match). Check each group against the printed key."
+        : "That is not a recovery key. It has 14 groups of 4 letters and digits, like XXXX-XXXX-….",
+    );
+  }
+}
+
 /** The keyring changed on another device while a rotation was prepared. */
 export class KeyringChangedError extends Error {
   constructor() {
@@ -541,16 +558,7 @@ function keptRecoveryKey(
       "This account has no recovery key yet. Choose to make a new one.",
     );
   }
-  let key: Uint8Array;
-  try {
-    key = parseRecoveryKey(typed);
-  } catch (e) {
-    throw new WrongRecoveryKeyError(
-      e instanceof Error && e.message.includes("checksum")
-        ? "That recovery key has a typo (its checksum does not match)."
-        : "That is not a recovery key.",
-    );
-  }
+  const key = parseTypedRecoveryKey(typed);
   let opened: Uint8Array;
   try {
     opened = unwrapMasterKeyWithRecoveryKey(recoveryWrappedMK, key);

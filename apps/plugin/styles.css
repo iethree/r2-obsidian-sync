@@ -154,3 +154,15 @@
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-s);
 }
+
+/* Recovery key unlock (src/ui/recovery-flow.ts) */
+
+.r2os-recovery-link {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.r2os-recovery-input {
+  width: 100%;
+  font-family: var(--font-monospace);
+}

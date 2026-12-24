@@ -105,75 +105,95 @@ The plugin then uploads the vault. The status bar shows "Sync: syncing", then
 "Sync: synced".
 
 To sync another Obsidian vault on the same device, install the plugin in that
-vault too and run setup there. Use a pairing code (see the next section), unlock
-with the same passphrase, and create a second remote vault. One account holds
-many vaults.
+vault too and run setup there. Pair it like a new device (see the next
+section) and create a second remote vault. One account holds many vaults.
 
 ## 4. Pair more devices
 
-A new device enrols with a pairing code from a device that is already set up.
-The admin secret also works, but a pairing code keeps the admin secret off your
-other devices.
+A new device enrols with a pairing code from a device that is already set up
+and unlocked. The admin secret also works, but a pairing code keeps the admin
+secret off your other devices, and a paired device can unlock without your
+passphrase.
 
-The plugin has no button for pairing codes yet. A Devices section in settings,
-to make pairing codes and revoke devices, is coming (card #10). Until then, make
-a code with the API:
-
-1. On a device that is set up, open
-   `<vault>/.obsidian/plugins/r2os-sync/data.json` and copy the `deviceToken`
-   value. This file is never synced. Keep the token secret: it is the device's
-   password for the Worker.
-2. Request a pairing code with that token:
-
-   ```bash
-   curl -X POST \
-     -H "Authorization: Bearer <deviceToken>" \
-     https://r2-obsidian-sync.<your-subdomain>.workers.dev/v1/pairing-codes
-   ```
-
-   The response is `201` with
-   `{"pairingCode":"XXXXX-XXXXX","expiresAt":<ms since epoch>}`. The code works
-   once, for 10 minutes.
-
-3. On the new device, install the plugin and open setup. Enter the Worker URL,
-   set "Sign in with" to "Pairing code (another device)", enter the code, and
-   click Connect. Case, spaces and the dash do not matter.
-4. The server already has an account, so the plugin asks for your passphrase.
-   Enter it to unlock.
-5. Choose the existing remote vault and click Connect. If the Obsidian vault
+1. On a device that is set up, open Settings > R2 Encrypted Sync > Devices and
+   click **Pair**. (Unlock sync first if the button is greyed out.) The plugin
+   shows a code like `ABCDE-FGHJK-MNPQR-STVWX`. It works once, for about 10
+   minutes. Keep this window open.
+2. On the new device, install the plugin and open setup. Enter the Worker URL,
+   set "Sign in with" to "Pairing code (another device)", type the code, and
+   click Connect. Case, spaces and dashes do not matter. Only the first half
+   of the code goes to the server; the second half never leaves your devices.
+3. The new device shows a fingerprint and waits. The existing device notices
+   the new one, wraps the master key to its key, and shows a fingerprint too.
+   **Check that the two fingerprints match.** If they differ, someone (the
+   server, for example) swapped in another key: revoke the device (below) and
+   pair again. The new device also refuses a key that the existing device did
+   not wrap, and stops with an error.
+4. Choose the existing remote vault and click Connect. If the Obsidian vault
    already has files, they are merged with the remote vault. A file that
    differs on both sides keeps this device's version and gets a conflict copy
    of the other.
 
+If pairing does not finish, click "Use the passphrase instead" on the new
+device and unlock with your passphrase (or your recovery key, see
+[below](#the-recovery-key-and-your-passphrase)).
+
 Edits then reach the other devices within seconds while they are open (they
 get a WebSocket notification), or within 60 seconds otherwise.
 
+The Devices section lists every enrolled device: when it was added, whether
+with the admin secret or a pairing code (and from which device), and whether
+it unlocks without the passphrase. Devices are shown by the first 8
+characters of their ID. The settings tab on each device shows its full ID
+("Server …, device …").
+
 ### Revoke a device
 
-Until the Devices section lands, revoke a lost device with the API. The device
-ID is shown in the plugin's settings tab on that device ("Server …, device
-…") and is `deviceId` in its `data.json`. Write each device's ID down when you
-set it up, because you cannot look it up once the device is gone. Use any other
-device's token:
+In Settings > R2 Encrypted Sync > Devices, click **Revoke** next to the lost
+device and confirm. This deletes the device's token and its wrapped key from
+the server at once, so it can no longer reach the Worker or unlock from the
+server. The device you are using has no Revoke button: revoke it from
+another device.
 
-```bash
-curl -X DELETE \
-  -H "Authorization: Bearer <deviceToken of a device you still have>" \
-  https://r2-obsidian-sync.<your-subdomain>.workers.dev/v1/devices/<deviceId>
-```
+Revoking does not change any keys. A revoked device that kept a copy of the
+master key could still open vault keys it gets hold of, so the plugin goes
+straight on to rotate the master key (next section).
 
-This deletes the device's token, so it can no longer reach the Worker. It does
-not change any keys. The lost device can still decrypt any data it already
-holds.
+### Rotate the master key
+
+Rotation makes a new master key and rewraps every vault key, every remaining
+device, your passphrase and your recovery key under it, in one request. Files
+are not re-encrypted: the vault keys stay the same. A device that was revoked
+before the rotation cannot open anything wrapped under the new key.
+
+Rotation opens by itself after a revocation. You can also start it from
+Devices > **Rotate master key** > Rotate. It asks for:
+
+- **Your passphrase.** Rotation needs it. If you have forgotten it, unlock
+  with the recovery key first, which sets a new one.
+- **The recovery key.** Choose one:
+  - "Make a new recovery key" (the default). The plugin shows the new key
+    once. Save it, turn on "I have saved my new recovery key", and click
+    Rotate. The old recovery key stops working.
+  - "Keep my current recovery key". Type in the current key; the plugin checks
+    it before anything is sent.
+
+Other devices pick up the new key the next time they unlock. Their stored
+device keys still work, because their wraps were rewrapped too.
+
+If you revoke a device and the rotation does not finish (you cancel it, or a
+request fails), Devices on the device you revoked from shows **Master key
+rotation pending** with a **Rotate now** button until a rotation succeeds.
 
 ## 5. Unlock and lock
 
 When Obsidian starts, the plugin needs your passphrase to unlock the keys. With
 "Remember unlock on this device" on (the default) and Obsidian 1.11.4 or later,
-the plugin stores the key in Obsidian's secret storage and unlocks without
-asking. On older versions it asks on every launch.
+the plugin keeps this device's own key in Obsidian's secret storage, and the
+server holds the master key wrapped to that key. The plugin then unlocks
+without asking. On older versions it asks on every launch.
 
-The "Lock" command, or Lock in the settings tab, forgets the key until you
+The "Lock" command, or Lock in the settings tab, forgets the keys until you
 unlock again. Keys are never written to `data.json`.
 
 ## The recovery key and your passphrase
@@ -184,18 +204,30 @@ Nobody can reset the passphrase for you.
 
 - Store the recovery key offline: print it, or put it in a password manager
   that is not inside a synced vault. Do not store it in the vault itself. The
-  plugin does not keep a copy, and you cannot show it again.
+  plugin does not keep a copy, and you cannot show it again. Rotating the
+  master key with "Make a new recovery key" replaces it.
 - Use a passphrase you will remember, and save it in your password manager.
-- The plugin cannot unlock with the recovery key yet. The account stores a copy
-  of the master key wrapped under the recovery key, so a later version can use
-  it. Until then, keep the passphrase safe: new devices can only unlock with
-  it.
 - A device that is set up keeps its own copy of your files. While you have one,
   you can still read your notes even if you lose the passphrase.
 
-## Coming later
+### If you forget your passphrase
 
-- **Devices settings** (card #10): pairing codes and revocation from the
-  settings tab.
-- **Garbage collection and retention** (card #11): the plugin keeps every
-  version for now.
+Unlock with the recovery key. It works in the unlock window and in setup's
+account step. If no set-up device is left, install the plugin on a device,
+open setup, connect with the admin secret, and use the recovery key at the
+account step.
+
+1. Under the passphrase field, click **Use recovery key instead**.
+2. Type the recovery key, then click Continue. Case, spaces and hyphens do not
+   matter. If you mistype a character, the plugin says the key has a typo (its
+   built-in checksum does not match); check each group against your copy. If
+   the key is well formed but is not this account's (an old key replaced by a
+   rotation, for example), the plugin says so.
+3. Choose a new passphrase (at least 12 characters) and confirm it. This step
+   is required: the plugin does not unlock until the new passphrase is saved
+   on the server. It replaces the forgotten passphrase on every device. The
+   recovery key stays the same and keeps working.
+4. The plugin unlocks. In setup, choose the remote vault as usual.
+
+If another device rotates the master key while you do this, the plugin stops
+and asks you to unlock again. Nothing is changed.

@@ -3,6 +3,7 @@ import { DecryptionError, newKdfParams } from "@r2os/crypto";
 import {
   AccountClient,
   AccountExistsError,
+  checkNewPassphrase,
   createAccount,
   createRemoteVault,
   hasAccount,
@@ -193,6 +194,18 @@ describe("vaults", () => {
         wrappedVK: one.record.wrappedVK,
       }),
     ).toThrow(DecryptionError);
+  });
+});
+
+describe("new passphrase", () => {
+  test("must be long enough and confirmed", () => {
+    expect(() => checkNewPassphrase("short", "short")).toThrow("at least 12");
+    expect(() =>
+      checkNewPassphrase("long enough words", "long enough wordz"),
+    ).toThrow("do not match");
+    expect(() =>
+      checkNewPassphrase("long enough words", "long enough words"),
+    ).not.toThrow();
   });
 });
 

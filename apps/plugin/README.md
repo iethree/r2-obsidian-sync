@@ -32,6 +32,7 @@ runtime only connect those modules to Obsidian.
 | `account.ts`          | Enrolment, creating and unlocking the account, the vault registry (§6.1)        |
 | `keyring.ts`          | Converts the keyring and device wraps between crypto's bytes and protocol JSON  |
 | `devices.ts`          | Device keys, pairing, revocation, MK rotation, the vault key commitment (§3.2)  |
+| `recovery.ts`         | Unlocking with the recovery key, then the forced passphrase reset (§3.2)        |
 | `vault-adapter.ts`    | The engine's `VaultAdapter` over `app.vault`, `fileManager` and `vault.adapter` |
 | `transport.ts`        | The engine's `HttpTransport` over `requestUrl`                                  |
 | `head-socket.ts`      | The head-notification WebSocket, with reconnects and pings                      |
@@ -62,12 +63,23 @@ runtime only connect those modules to Obsidian.
   MK is ever written to `data.json` or IndexedDB. An install that stored MK
   itself in secret storage (before device wraps) is moved over on its next
   launch, and the stored MK is deleted.
+- **Recovery key** (`ui/recovery-flow.ts`, over `recovery.ts`): "Use recovery
+  key instead" under the passphrase in the unlock modal and setup. The typed
+  key's checksum catches typos before any request; then it opens the
+  keyring's `recoveryWrappedMK`. A wrong key fails the unwrap, and each case
+  has its own message. The user must then choose a new passphrase: MK is
+  wrapped under it (same KDF cost, new salt) and stored with
+  `PUT /v1/keyring`, conditional on the keyring version, keeping the recovery
+  wrap as it was. On a 409 the plugin re-reads the keyring and retries,
+  unless the recovery wrap changed (MK was rotated elsewhere), which stops
+  it. Only then does it unlock, as a `"trusted"` source.
 - **Vault key commitment**: the server knows each device's public key, so it
   could forge a wrap of another MK. `data.json` keeps, per vault,
   HKDF(VK, "r2os/v1/vk-commit"), recorded when the device got VK from the
-  passphrase, a new account or authenticated pairing. An unlock from the
-  device wrap must give a VK with the same commitment. Otherwise the plugin
-  warns that the server may be compromised and asks for the passphrase.
+  passphrase, the recovery key, a new account or authenticated pairing. An
+  unlock from the device wrap must give a VK with the same commitment.
+  Otherwise the plugin warns that the server may be compromised and asks for
+  the passphrase.
 - **Pairing** (Settings > Devices > Pair, and "Pairing code" in setup): the
   existing device shows a 20-character code, the server's 10 plus 10 secret
   ones the server never sees. The new device enrols with the server part, its

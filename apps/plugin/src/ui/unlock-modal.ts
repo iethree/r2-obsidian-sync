@@ -1,27 +1,56 @@
-// Asks for the passphrase when there is no remembered unlock (plan §6.1).
+// Asks for the passphrase when there is no remembered unlock (plan §6.1), or
+// the recovery key if the passphrase is forgotten (recovery-flow.ts).
 
 import { type App, Modal, Setting } from "obsidian";
 import { unlockAccount } from "../account.ts";
 import type R2SyncPlugin from "../main.ts";
 import { describeProblem } from "../status.ts";
+import { RecoveryFlow, recoveryLink } from "./recovery-flow.ts";
 
 export class UnlockModal extends Modal {
+  private readonly recovery: RecoveryFlow;
+
   constructor(
     app: App,
     private readonly plugin: R2SyncPlugin,
   ) {
     super(app);
+    this.recovery = new RecoveryFlow({
+      plugin,
+      page: (intro) => this.page(intro),
+      back: () => this.passphraseStep(),
+      done: async (mk) => {
+        await this.plugin.unlockWith(mk, "trusted");
+        this.close();
+      },
+    });
   }
 
   override onOpen(): void {
-    const { contentEl } = this;
     this.setTitle(
       `Unlock sync for ${this.plugin.settings.vaultName || "this vault"}`,
     );
+    this.passphraseStep();
+  }
+
+  override onClose(): void {
+    this.recovery.dispose();
+    this.contentEl.empty();
+  }
+
+  private page(intro: string | null): { el: HTMLElement; error: HTMLElement } {
+    const el = this.contentEl;
+    el.empty();
+    if (intro) el.createEl("p", { text: intro });
+    const error = el.createDiv({ cls: "r2os-error" });
+    return { el, error };
+  }
+
+  private passphraseStep(): void {
+    const { el, error } = this.page(null);
     let passphrase = "";
-    const error = contentEl.createDiv({ cls: "r2os-error" });
     const submit = async (button: HTMLButtonElement) => {
-      if (!passphrase) return;
+      if (!passphrase || button.disabled) return;
       error.setText("");
       button.disabled = true;
       button.setText("Unlocking… (this can take a few seconds)");
@@ -44,7 +73,7 @@ export class UnlockModal extends Modal {
       }
     };
     let unlockButton: HTMLButtonElement | null = null;
-    new Setting(contentEl).setName("Passphrase").addText((text) => {
+    new Setting(el).setName("Passphrase").addText((text) => {
       text.inputEl.type = "password";
       text.inputEl.autocomplete = "current-password";
       text.onChange((v) => (passphrase = v));
@@ -53,7 +82,7 @@ export class UnlockModal extends Modal {
       });
       window.setTimeout(() => text.inputEl.focus(), 0);
     });
-    new Setting(contentEl)
+    new Setting(el)
       .addButton((b) => {
         unlockButton = b.buttonEl;
         b.setButtonText("Unlock")
@@ -61,9 +90,6 @@ export class UnlockModal extends Modal {
           .onClick(() => void submit(b.buttonEl));
       })
       .addButton((b) => b.setButtonText("Not now").onClick(() => this.close()));
-  }
-
-  override onClose(): void {
-    this.contentEl.empty();
+    recoveryLink(el, () => this.recovery.start());
   }
 }

@@ -249,6 +249,20 @@ export class WrongPassphraseError extends Error {
   }
 }
 
+/** The shortest passphrase setup and a passphrase reset accept. */
+export const MIN_PASSPHRASE_LENGTH = 12;
+
+/**
+ * Checks a new passphrase and its confirmation. Throws with a message for
+ * the user if it is too short or the two do not match.
+ */
+export function checkNewPassphrase(passphrase: string, confirm: string): void {
+  if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new Error(`Use at least ${MIN_PASSPHRASE_LENGTH} characters.`);
+  }
+  if (passphrase !== confirm) throw new Error("The passphrases do not match.");
+}
+
 export interface CreatedAccount {
   mk: Uint8Array;
   /** The printable recovery key. Show it once; it is not stored anywhere. */

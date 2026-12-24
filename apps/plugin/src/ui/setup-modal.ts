@@ -10,10 +10,12 @@
 import { type App, Modal, Notice, Setting } from "obsidian";
 import {
   AccountClient,
+  checkNewPassphrase,
   createAccount,
   createRemoteVault,
   hasAccount,
   listRemoteVaults,
+  MIN_PASSPHRASE_LENGTH,
   normalizeServerUrl,
   type RemoteVault,
   unlockAccount,
@@ -30,20 +32,29 @@ import type R2SyncPlugin from "../main.ts";
 import { isEnrolled } from "../settings.ts";
 import { describeProblem } from "../status.ts";
 import { ApiError } from "../sync/api.ts";
-
-/** Shortest passphrase accepted when creating an account. */
-export const MIN_PASSPHRASE_LENGTH = 12;
+import { RecoveryFlow, recoveryLink } from "./recovery-flow.ts";
 
 export class SetupModal extends Modal {
   /** The master key once created or unlocked. Wiped when the modal closes. */
   private mk: Uint8Array | null = null;
   private closed = false;
+  private readonly recovery: RecoveryFlow;
 
   constructor(
     app: App,
     private readonly plugin: R2SyncPlugin,
   ) {
     super(app);
+    this.recovery = new RecoveryFlow({
+      plugin,
+      page: (intro) => this.page(intro),
+      back: () => this.unlockStep(),
+      done: async (mk) => {
+        this.mk?.fill(0);
+        this.mk = mk.slice();
+        await this.vaultStep();
+      },
+    });
   }
 
   override onOpen(): void {
@@ -55,6 +66,7 @@ export class SetupModal extends Modal {
 
   override onClose(): void {
     this.closed = true;
+    this.recovery.dispose();
     this.contentEl.empty();
     this.mk?.fill(0);
     this.mk = null;
@@ -292,6 +304,7 @@ export class SetupModal extends Modal {
       .addButton((b) =>
         b.setButtonText("Use another server").onClick(() => this.serverStep()),
       );
+    recoveryLink(el, () => this.recovery.start());
   }
 
   private createStep(): void {
@@ -325,13 +338,7 @@ export class SetupModal extends Modal {
             "Creating… (this can take a few seconds)",
             error,
             async () => {
-              if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
-                throw new Error(
-                  `Use at least ${MIN_PASSPHRASE_LENGTH} characters.`,
-                );
-              }
-              if (passphrase !== confirm)
-                throw new Error("The passphrases do not match.");
+              checkNewPassphrase(passphrase, confirm);
               const created = await createAccount(
                 this.plugin.accountClient(),
                 passphrase,

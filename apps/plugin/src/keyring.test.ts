@@ -9,7 +9,11 @@ import {
   wrapMasterKeyWithRecoveryKey,
 } from "@r2os/crypto";
 import { Keyring } from "@r2os/protocol";
-import { decodeKeyring, encodeKeyring } from "./keyring.ts";
+import {
+  decodeKeyring,
+  encodeKeyring,
+  replacePassphraseWrap,
+} from "./keyring.ts";
 
 const cheap = () => newKdfParams({ m: 64, t: 1, p: 1 });
 
@@ -45,6 +49,30 @@ describe("keyring adapter", () => {
     const keyring = encodeKeyring(wrap);
     expect("recoveryWrappedMK" in keyring).toBe(false);
     expect(decodeKeyring(keyring).recoveryWrappedMK).toBeNull();
+  });
+
+  test("replacing the passphrase entry keeps the recovery wrap", async () => {
+    const mk = generateMasterKey();
+    const recovery = generateRecoveryKey();
+    const keyring = encodeKeyring(
+      await wrapMasterKeyWithPassphrase(mk, "old", cheap()),
+      wrapMasterKeyWithRecoveryKey(mk, recovery),
+    );
+    const fresh = await wrapMasterKeyWithPassphrase(mk, "new", cheap());
+    const replaced = replacePassphraseWrap(keyring, fresh);
+    expect(replaced.recoveryWrappedMK).toBe(keyring.recoveryWrappedMK!);
+    expect(replaced.kdf.salt).not.toBe(keyring.kdf.salt);
+    const decoded = decodeKeyring(replaced);
+    expect(decoded.passphrase.kdf).toEqual(fresh.kdf);
+    expect(
+      await unwrapMasterKeyWithPassphrase(decoded.passphrase, "new"),
+    ).toEqual(mk);
+    expect(
+      unwrapMasterKeyWithRecoveryKey(decoded.recoveryWrappedMK!, recovery),
+    ).toEqual(mk);
+    // Without a recovery wrap there is still none.
+    const bare = replacePassphraseWrap(encodeKeyring(fresh), fresh);
+    expect("recoveryWrappedMK" in bare).toBe(false);
   });
 
   test("rejects malformed keyrings", async () => {
