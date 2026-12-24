@@ -52,6 +52,7 @@ export const HKDF_INFO = Object.freeze({
   content: "r2os/v1/vault/k_content",
   meta: "r2os/v1/vault/k_meta",
   id: "r2os/v1/vault/k_id",
+  vaultKeyCommitment: "r2os/v1/vk-commit",
 });
 
 /** HKDF-SHA256 with an empty salt and a 32-byte output. */
@@ -126,6 +127,30 @@ export async function unwrapMasterKeyWithPassphrase(
   const kek = await deriveKeyFromPassphrase(passphrase, wrap.kdf, backend);
   try {
     return openKey(kek, wrap.wrappedMK, ctx);
+  } finally {
+    wipe(kek);
+  }
+}
+
+/**
+ * Wraps a new MK under the same passphrase KEK as an existing wrap, which is
+ * what a master key rotation needs. It derives the KEK once, checks it opens
+ * the old wrap (so a wrong passphrase throws {@link DecryptionError}), and
+ * seals the new MK with the same KDF parameters. Returns the old MK and the
+ * new wrap.
+ */
+export async function rewrapMasterKeyWithPassphrase(
+  wrap: PassphraseWrap,
+  passphrase: string,
+  newMk: Uint8Array,
+  backend?: Argon2Backend,
+): Promise<{ mk: Uint8Array<ArrayBuffer>; wrap: PassphraseWrap }> {
+  assertLength(newMk, KEY_LENGTH, "master key");
+  const ctx = passphraseCtx(wrap.kdf);
+  const kek = await deriveKeyFromPassphrase(passphrase, wrap.kdf, backend);
+  try {
+    const mk = openKey(kek, wrap.wrappedMK, ctx);
+    return { mk, wrap: { kdf: wrap.kdf, wrappedMK: seal(kek, newMk, ctx) } };
   } finally {
     wipe(kek);
   }
@@ -313,6 +338,18 @@ export function unwrapVaultKey(
   } finally {
     wipe(kek);
   }
+}
+
+/**
+ * A public commitment to a vault key: HKDF(VK, "r2os/v1/vk-commit"). A device
+ * stores it once it has VK from a source the server cannot forge (passphrase,
+ * recovery key or authenticated pairing). Vault keys survive MK rotation, so
+ * a later unlock through a device wrap, which the server could forge, must
+ * produce a VK with the same commitment.
+ */
+export function vaultKeyCommitment(vk: Uint8Array): Uint8Array<ArrayBuffer> {
+  assertLength(vk, KEY_LENGTH, "vault key");
+  return hkdfSha256(vk, HKDF_INFO.vaultKeyCommitment);
 }
 
 // ------------------------------------------------------------------ subkeys

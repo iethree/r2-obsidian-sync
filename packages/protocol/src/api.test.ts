@@ -3,6 +3,7 @@ import {
   CommitConflictResponse,
   CreatePairingCodeResponse,
   CreateVaultRequest,
+  DeviceInfo,
   EnrollRequest,
   EnrollResponse,
   ErrorResponse,
@@ -12,6 +13,9 @@ import {
   GetKeyringResponse,
   HeadMessage,
   KeyringConflictResponse,
+  ListDevicesResponse,
+  RotateKeyringRequest,
+  RotateKeyringResponse,
   LatestCheckpointResponse,
   ListCheckpointsResponse,
   ListCommitsQuery,
@@ -67,7 +71,15 @@ test("ErrorResponse", () => {
 describe("enroll", () => {
   test("request is an admin secret or a pairing code", () => {
     accepts(EnrollRequest, { kind: "admin", adminSecret: "s3cret" });
-    accepts(EnrollRequest, { kind: "pairing", pairingCode: "123-456" });
+    const pairing = {
+      kind: "pairing",
+      pairingCode: "123-456",
+      xwingPublicKey: bytes,
+      keyProof: bytes,
+    };
+    accepts(EnrollRequest, pairing);
+    rejects(EnrollRequest, { ...pairing, xwingPublicKey: undefined });
+    rejects(EnrollRequest, { ...pairing, keyProof: "" });
     rejects(EnrollRequest, { kind: "admin", pairingCode: "123-456" });
     rejects(EnrollRequest, { kind: "admin", adminSecret: "" });
     rejects(EnrollRequest, { kind: "magic" });
@@ -112,7 +124,48 @@ describe("keyring", () => {
 test("devices", () => {
   accepts(GetDeviceResponse, wrap);
   accepts(PutDeviceRequest, wrap);
+  accepts(PutDeviceRequest, { ...wrap, pairingProof: bytes });
   rejects(PutDeviceRequest, { ...wrap, wrappedMK: "" });
+  rejects(PutDeviceRequest, { ...wrap, pairingProof: "" });
+
+  const info = {
+    deviceId,
+    enrolledVia: "pairing",
+    createdAt: 1,
+    pairedBy: "device-PAIRER01",
+    xwingPublicKey: bytes,
+    keyProof: bytes,
+    hasWrap: false,
+  };
+  accepts(ListDevicesResponse, { devices: [] });
+  accepts(ListDevicesResponse, { devices: [info] });
+  accepts(DeviceInfo, {
+    ...info,
+    enrolledVia: "admin",
+    pairedBy: null,
+    xwingPublicKey: null,
+    keyProof: null,
+    hasWrap: false,
+  });
+  rejects(DeviceInfo, { ...info, enrolledVia: "magic" });
+  rejects(DeviceInfo, { ...info, hasWrap: undefined });
+  rejects(DeviceInfo, { ...info, pairedBy: "x" });
+});
+
+test("keyring rotation", () => {
+  const request = {
+    expectedVersion: 3,
+    keyring,
+    devices: [wrap],
+    vaults: [{ vaultId: record.vaultId, wrappedVK: bytes }],
+  };
+  accepts(RotateKeyringRequest, request);
+  accepts(RotateKeyringRequest, { ...request, devices: [], vaults: [] });
+  rejects(RotateKeyringRequest, { ...request, keyring: null });
+  rejects(RotateKeyringRequest, { ...request, vaults: [{ vaultId: "../x" }] });
+  rejects(RotateKeyringRequest, { ...request, devices: [{ deviceId }] });
+  rejects(RotateKeyringRequest, { ...request, expectedVersion: -1 });
+  accepts(RotateKeyringResponse, { version: 4 });
 });
 
 test("vaults", () => {

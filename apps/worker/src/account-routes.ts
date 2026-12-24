@@ -9,6 +9,7 @@ import {
   EnrollRequest,
   PutDeviceRequest,
   PutKeyringRequest,
+  RotateKeyringRequest,
   routes,
   type CreatePairingCodeResponse,
   type CreateVaultResponse,
@@ -16,8 +17,10 @@ import {
   type GetDeviceResponse,
   type GetKeyringResponse,
   type KeyringConflictResponse,
+  type ListDevicesResponse,
   type ListVaultsResponse,
   type PutKeyringResponse,
+  type RotateKeyringResponse,
 } from "@r2os/protocol";
 import { HttpError, json, noContent, readJson } from "./http.ts";
 import { deviceRoute, publicRoute, type Route } from "./router.ts";
@@ -35,6 +38,15 @@ function deviceNotFound(deviceId: string) {
   return new HttpError(404, "not_found", `no device ${deviceId}`);
 }
 
+/** A rotation carries a ~3 KiB wrap per device, so it gets a larger limit. */
+const MAX_ROTATION_BODY_BYTES = 1024 * 1024;
+
+const ROTATION_MISMATCH = {
+  version: "the keyring changed since it was read",
+  devices: "the devices with a wrap are not the ones given",
+  vaults: "the vaults in the registry are not the ones given",
+} as const;
+
 export const accountRoutes: Route[] = [
   publicRoute("POST", routes.enroll(), async ({ request, services }) => {
     const body = await readJson(request, EnrollRequest);
@@ -48,7 +60,10 @@ export const accountRoutes: Route[] = [
       }
       enrolled = await services.account.enrollWithAdminSecret();
     } else {
-      enrolled = await services.account.enrollWithPairingCode(body.pairingCode);
+      enrolled = await services.account.enrollWithPairingCode(
+        body.pairingCode,
+        { xwingPublicKey: body.xwingPublicKey, keyProof: body.keyProof },
+      );
       if (!enrolled) {
         throw new HttpError(
           401,
@@ -75,6 +90,28 @@ export const accountRoutes: Route[] = [
     const { ok, version } = await services.account.putKeyring(body);
     if (!ok) return json({ version } satisfies KeyringConflictResponse, 409);
     return json({ version } satisfies PutKeyringResponse);
+  }),
+
+  deviceRoute("POST", routes.rotateKeyring(), async ({ request, services }) => {
+    const body = await readJson(
+      request,
+      RotateKeyringRequest,
+      MAX_ROTATION_BODY_BYTES,
+    );
+    const result = await services.account.rotateKeyring(body);
+    if (!result.ok) {
+      throw new HttpError(
+        409,
+        `${result.mismatch}_mismatch`,
+        ROTATION_MISMATCH[result.mismatch],
+      );
+    }
+    return json({ version: result.version } satisfies RotateKeyringResponse);
+  }),
+
+  deviceRoute("GET", routes.devices(), async ({ services }) => {
+    const devices = await services.account.listDevices();
+    return json({ devices } satisfies ListDevicesResponse);
   }),
 
   deviceRoute("GET", `${API_PREFIX}/devices/:id`, async (ctx) => {

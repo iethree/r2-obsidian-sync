@@ -5,11 +5,13 @@
 
 import type {
   CreatePairingCodeResponse,
+  DeviceInfo,
   DeviceWrap,
   EnrollResponse,
   GetKeyringResponse,
   Keyring,
   PutKeyringRequest,
+  RotateKeyringRequest,
   VaultRecord,
 } from "@r2os/protocol";
 import {
@@ -27,6 +29,20 @@ export const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
 /** `ok: false` means `expectedVersion` was stale; `version` is the stored one. */
 export type PutKeyringResult = { ok: boolean; version: number };
 
+/** The X-Wing public key a pairing device enrols with, and its proof. */
+export interface EnrolmentKey {
+  xwingPublicKey: string;
+  keyProof: string;
+}
+
+/**
+ * The result of a rotation. `ok: false` says what no longer matched; nothing
+ * was written.
+ */
+export type RotateKeyringResult =
+  | { ok: true; version: number }
+  | { ok: false; mismatch: "version" | "devices" | "vaults" };
+
 /**
  * What the Worker's routes need from the account. `AccountDO` exposes it over
  * RPC; tests call an {@link AccountService} directly. Arguments have been
@@ -36,10 +52,15 @@ export interface AccountApi {
   /** Enrols a new device. The caller has checked `ADMIN_SECRET`. */
   enrollWithAdminSecret(): Promise<EnrollResponse>;
   /**
-   * Enrols a new device with a pairing code and uses the code up. `null` if
-   * the code is unknown, used or expired.
+   * Enrols a new device with a pairing code and uses the code up. Records the
+   * device's X-Wing key and proof, and the device that minted the code, for
+   * that device to find with {@link listDevices}. `null` if the code is
+   * unknown, used or expired.
    */
-  enrollWithPairingCode(pairingCode: string): Promise<EnrollResponse | null>;
+  enrollWithPairingCode(
+    pairingCode: string,
+    key: EnrolmentKey,
+  ): Promise<EnrollResponse | null>;
   /** The ID of the device the token belongs to; `null` if none (or revoked). */
   authenticate(deviceToken: string): Promise<string | null>;
   /** Mints a one-time pairing code on behalf of device `createdBy`. */
@@ -47,6 +68,14 @@ export interface AccountApi {
   getKeyring(): Promise<GetKeyringResponse>;
   /** Stores the keyring if the stored version equals `expectedVersion`. */
   putKeyring(request: PutKeyringRequest): Promise<PutKeyringResult>;
+  /**
+   * Replaces the keyring, every device wrap and every vault's `wrappedVK` in
+   * one transaction, if the version, the set of wrapped devices and the set
+   * of vaults all still match the request.
+   */
+  rotateKeyring(request: RotateKeyringRequest): Promise<RotateKeyringResult>;
+  /** Every enrolled device, oldest first. */
+  listDevices(): Promise<DeviceInfo[]>;
   /** `null` if the device has no wrap or does not exist. */
   getDeviceWrap(deviceId: string): Promise<DeviceWrap | null>;
   /** Stores the wrap of `wrap.deviceId`; `false` if no such device is enrolled. */
@@ -90,7 +119,23 @@ const MIGRATIONS = [
       created_at INTEGER NOT NULL
     )`,
   ],
+  [
+    // The device whose pairing code a device used, and the X-Wing key and
+    // proof it enrolled with (JSON `EnrolmentKey`).
+    "ALTER TABLE devices ADD COLUMN paired_by TEXT",
+    "ALTER TABLE devices ADD COLUMN enrolment_key TEXT",
+  ],
 ];
+
+interface DeviceRow {
+  [column: string]: string | number | null;
+  id: string;
+  enrolled_via: string;
+  created_at: number;
+  wrap: string | null;
+  paired_by: string | null;
+  enrolment_key: string | null;
+}
 
 export class AccountService implements AccountApi {
   constructor(
@@ -108,6 +153,7 @@ export class AccountService implements AccountApi {
 
   async enrollWithPairingCode(
     pairingCode: string,
+    key: EnrolmentKey,
   ): Promise<EnrollResponse | null> {
     const codeHash = await sha256Hex(normalizePairingCode(pairingCode));
     const enrolment = await newEnrolment();
@@ -116,13 +162,13 @@ export class AccountService implements AccountApi {
     return this.sql.transaction(() => {
       const now = this.clock.now();
       this.deleteExpiredPairingCodes(now);
-      const used = this.sql.exec(
-        "DELETE FROM pairing_codes WHERE code_hash = ? AND expires_at > ? RETURNING code_hash",
+      const used = this.sql.exec<{ created_by: string }>(
+        "DELETE FROM pairing_codes WHERE code_hash = ? AND expires_at > ? RETURNING created_by",
         codeHash,
         now,
-      );
-      if (used.length === 0) return null;
-      this.insertDevice(enrolment, "pairing");
+      )[0];
+      if (!used) return null;
+      this.insertDevice(enrolment, "pairing", used.created_by, key);
       return enrolment.response;
     });
   }
@@ -185,6 +231,101 @@ export class AccountService implements AccountApi {
     });
   }
 
+  async rotateKeyring(
+    request: RotateKeyringRequest,
+  ): Promise<RotateKeyringResult> {
+    return this.sql.transaction((): RotateKeyringResult => {
+      const version =
+        this.sql.exec<{ version: number }>(
+          "SELECT version FROM keyring WHERE id = 1",
+        )[0]?.version ?? 0;
+      if (version === 0 || version !== request.expectedVersion) {
+        return { ok: false, mismatch: "version" };
+      }
+
+      // Each device that has a wrap now must get exactly one new wrap, to
+      // the same public key. A wrap added, removed or re-keyed since the
+      // client read them is a mismatch.
+      const wrapped = new Map(
+        this.sql
+          .exec<{ id: string; wrap: string }>(
+            "SELECT id, wrap FROM devices WHERE wrap IS NOT NULL",
+          )
+          .map((row) => [row.id, JSON.parse(row.wrap) as DeviceWrap]),
+      );
+      const newWraps = new Map(request.devices.map((w) => [w.deviceId, w]));
+      if (
+        newWraps.size !== request.devices.length ||
+        newWraps.size !== wrapped.size ||
+        request.devices.some(
+          (w) => wrapped.get(w.deviceId)?.xwingPublicKey !== w.xwingPublicKey,
+        )
+      ) {
+        return { ok: false, mismatch: "devices" };
+      }
+
+      const records = new Map(
+        this.sql
+          .exec<{ vault_id: string; record: string }>(
+            "SELECT vault_id, record FROM vaults",
+          )
+          .map((row) => [row.vault_id, JSON.parse(row.record) as VaultRecord]),
+      );
+      const newVKs = new Map(request.vaults.map((v) => [v.vaultId, v]));
+      if (
+        newVKs.size !== request.vaults.length ||
+        newVKs.size !== records.size ||
+        request.vaults.some((v) => !records.has(v.vaultId))
+      ) {
+        return { ok: false, mismatch: "vaults" };
+      }
+
+      this.sql.exec(
+        "UPDATE keyring SET version = ?, keyring = ? WHERE id = 1",
+        version + 1,
+        JSON.stringify(request.keyring),
+      );
+      for (const wrap of request.devices) {
+        this.sql.exec(
+          "UPDATE devices SET wrap = ? WHERE id = ?",
+          JSON.stringify(wrap),
+          wrap.deviceId,
+        );
+      }
+      for (const { vaultId, wrappedVK } of request.vaults) {
+        const record = { ...records.get(vaultId)!, wrappedVK };
+        this.sql.exec(
+          "UPDATE vaults SET record = ? WHERE vault_id = ?",
+          JSON.stringify(record),
+          vaultId,
+        );
+      }
+      return { ok: true, version: version + 1 };
+    });
+  }
+
+  async listDevices(): Promise<DeviceInfo[]> {
+    return this.sql
+      .exec<DeviceRow>(
+        "SELECT id, enrolled_via, created_at, wrap, paired_by, enrolment_key FROM devices ORDER BY created_at, rowid",
+      )
+      .map((row) => {
+        const wrap = row.wrap ? (JSON.parse(row.wrap) as DeviceWrap) : null;
+        const key = row.enrolment_key
+          ? (JSON.parse(row.enrolment_key) as EnrolmentKey)
+          : null;
+        return {
+          deviceId: row.id,
+          enrolledVia: row.enrolled_via === "admin" ? "admin" : "pairing",
+          createdAt: row.created_at,
+          pairedBy: row.paired_by,
+          xwingPublicKey: wrap?.xwingPublicKey ?? key?.xwingPublicKey ?? null,
+          keyProof: key?.keyProof ?? null,
+          hasWrap: wrap !== null,
+        };
+      });
+  }
+
   async getDeviceWrap(deviceId: string): Promise<DeviceWrap | null> {
     const row = this.sql.exec<{ wrap: string | null }>(
       "SELECT wrap FROM devices WHERE id = ?",
@@ -240,13 +381,25 @@ export class AccountService implements AccountApi {
     return rows.length > 0;
   }
 
-  private insertDevice(enrolment: Enrolment, via: "admin" | "pairing") {
+  private insertDevice(
+    enrolment: Enrolment,
+    via: "admin" | "pairing",
+    pairedBy: string | null = null,
+    key: EnrolmentKey | null = null,
+  ) {
     this.sql.exec(
-      "INSERT INTO devices (id, token_hash, enrolled_via, created_at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO devices (id, token_hash, enrolled_via, created_at, paired_by, enrolment_key) VALUES (?, ?, ?, ?, ?, ?)",
       enrolment.response.deviceId,
       enrolment.tokenHash,
       via,
       this.clock.now(),
+      pairedBy,
+      key
+        ? JSON.stringify({
+            xwingPublicKey: key.xwingPublicKey,
+            keyProof: key.keyProof,
+          })
+        : null,
     );
   }
 

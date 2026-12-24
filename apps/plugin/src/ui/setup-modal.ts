@@ -1,7 +1,9 @@
 // The setup flow (plan §6.1):
 //   1. Server: the Worker URL plus the admin secret or a pairing code.
 //   2. Account: create one (passphrase, then the recovery key, shown once) or
-//      unlock the existing one.
+//      unlock the existing one. A device that enrolled with a pairing code
+//      instead waits for the pairing device to wrap MK to it (plan §3.2), so
+//      it needs no passphrase.
 //   3. Vault: connect this Obsidian vault to a new or existing remote vault.
 // A device that is already enrolled starts at step 2.
 
@@ -16,6 +18,14 @@ import {
   type RemoteVault,
   unlockAccount,
 } from "../account.ts";
+import {
+  enrollWithPairingCode,
+  PAIRING_POLL_MS,
+  PAIRING_WAIT_MS,
+  type PairingEnrolment,
+  poll,
+  receivePairedKey,
+} from "../devices.ts";
 import type R2SyncPlugin from "../main.ts";
 import { isEnrolled } from "../settings.ts";
 import { describeProblem } from "../status.ts";
@@ -27,6 +37,7 @@ export const MIN_PASSPHRASE_LENGTH = 12;
 export class SetupModal extends Modal {
   /** The master key once created or unlocked. Wiped when the modal closes. */
   private mk: Uint8Array | null = null;
+  private closed = false;
 
   constructor(
     app: App,
@@ -36,12 +47,14 @@ export class SetupModal extends Modal {
   }
 
   override onOpen(): void {
+    this.closed = false;
     this.setTitle("Set up encrypted sync");
     if (isEnrolled(this.plugin.settings)) void this.accountStep();
     else this.serverStep();
   }
 
   override onClose(): void {
+    this.closed = true;
     this.contentEl.empty();
     this.mk?.fill(0);
     this.mk = null;
@@ -107,9 +120,21 @@ export class SetupModal extends Modal {
           secretSetting?.setName(
             kind === "admin" ? "Admin secret" : "Pairing code",
           );
+          secretSetting?.setDesc(
+            kind === "admin"
+              ? ""
+              : 'In Settings > Devices on a device that is set up, choose "Pair" to get a code.',
+          );
+          if (secretInput) {
+            secretInput.type = kind === "admin" ? "password" : "text";
+            secretInput.placeholder =
+              kind === "admin" ? "" : "ABCDE-FGHJK-MNPQR-STVWX";
+          }
         }),
     );
+    let secretInput: HTMLInputElement | null = null;
     secretSetting = new Setting(el).setName("Admin secret").addText((t) => {
+      secretInput = t.inputEl;
       t.inputEl.type = "password";
       t.onChange((v) => (secret = v.trim()));
     });
@@ -126,12 +151,22 @@ export class SetupModal extends Modal {
                   ? "Enter the admin secret."
                   : "Enter the pairing code.",
               );
-            const client = new AccountClient(serverUrl, this.plugin.transport);
-            const enrolled = await client.enroll(
-              kind === "admin"
-                ? { kind, adminSecret: secret }
-                : { kind, pairingCode: secret },
-            );
+            const transport = this.plugin.transport;
+            let pairing: PairingEnrolment | null = null;
+            let enrolled: { deviceId: string; deviceToken: string };
+            if (kind === "admin") {
+              enrolled = await new AccountClient(serverUrl, transport).enroll({
+                kind,
+                adminSecret: secret,
+              });
+            } else {
+              pairing = await enrollWithPairingCode(
+                serverUrl,
+                transport,
+                secret,
+              );
+              enrolled = pairing;
+            }
             await this.plugin.disconnect();
             Object.assign(settings, {
               serverUrl,
@@ -139,10 +174,65 @@ export class SetupModal extends Modal {
               deviceToken: enrolled.deviceToken,
             });
             await this.plugin.saveSettings();
-            await this.accountStep();
+            if (pairing) await this.pairingStep(pairing);
+            else await this.accountStep();
           }),
         ),
     );
+  }
+
+  // ----------------------------------------------------- 2. pairing
+
+  /** Waits for the device that showed the code to wrap MK to this one. */
+  private async pairingStep(enrolment: PairingEnrolment): Promise<void> {
+    const { el, error } = this.page(
+      "Step 2 of 3: waiting for the other device to finish pairing. Keep its pairing window open. It shows this fingerprint when it is done; check that they match:",
+    );
+    el.createEl("pre", {
+      text: enrolment.fingerprint,
+      cls: "r2os-recovery-key",
+    });
+    const passphraseButton = (s: Setting) =>
+      s.addButton((b) =>
+        b
+          .setButtonText("Use the passphrase instead")
+          .onClick(() => void this.accountStep()),
+      );
+    passphraseButton(new Setting(el));
+    let mk: Uint8Array | null;
+    try {
+      mk = await poll(
+        () => receivePairedKey(this.plugin.accountClient(), enrolment),
+        {
+          intervalMs: PAIRING_POLL_MS,
+          deadline: Date.now() + PAIRING_WAIT_MS,
+          cancelled: () => this.closed,
+        },
+      );
+    } catch (e) {
+      if (this.closed) return;
+      const { el: page, error: err } = this.page("Pairing failed.");
+      err.setText(message(e));
+      passphraseButton(new Setting(page));
+      return;
+    }
+    if (this.closed) return;
+    if (!mk) {
+      error.setText("The other device did not finish pairing in time.");
+      new Setting(el).addButton((b) =>
+        b
+          .setButtonText("Keep waiting")
+          .setCta()
+          .onClick(() => void this.pairingStep(enrolment)),
+      );
+      return;
+    }
+    this.mk = mk;
+    await this.plugin.keepPairedDeviceKey(enrolment.seed);
+    enrolment.seed.fill(0);
+    enrolment.key.fill(0);
+    new Notice("Paired. This device can unlock without your passphrase.");
+    await this.vaultStep();
   }
 
   // ----------------------------------------------------- 2. account

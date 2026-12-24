@@ -22,6 +22,9 @@ export function deviceWrap(deviceId: string): DeviceWrap {
   };
 }
 
+/** The key and proof a pairing device enrols with. */
+export const enrolmentKey = { xwingPublicKey: "AQID", keyProof: "BAUG" };
+
 export function vaultRecord(vaultId: string): VaultRecord {
   return { v: 1, vaultId, encName: bytes, wrappedVK: bytes };
 }

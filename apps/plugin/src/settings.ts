@@ -1,6 +1,7 @@
 // The plugin's data.json (plan §6.1, §6.5). Each Obsidian vault has its own
 // copy, which is how one account syncs several vaults. data.json holds the
-// device token, so the plugin's folder is never synced; it never holds keys.
+// device token, so the plugin's folder is never synced. It never holds keys;
+// the vault key commitments in it are one-way and safe to reveal.
 
 import { DEFAULT_CHECKPOINT_INTERVAL } from "./sync/checkpoints.ts";
 import type { RetentionPolicy } from "./sync/gc.ts";
@@ -21,8 +22,19 @@ export interface PluginSettings {
    * unlocking works offline.
    */
   wrappedVK: string;
+  /**
+   * Base64url HKDF(VK, "r2os/v1/vk-commit") per vault ID, recorded when the
+   * device got the vault key from a source the server cannot forge. An unlock
+   * from the device's wrap must give a vault key that matches (devices.ts).
+   */
+  vaultKeyCommitments: Record<string, string>;
   /** Remember the unlock in Obsidian's secret storage, where available. */
   rememberUnlock: boolean;
+  /**
+   * A device was revoked but the master key has not been rotated since.
+   * Settings > Devices warns until a rotation succeeds.
+   */
+  rotationPending: boolean;
   /** A file is pushed after this long with no further edits. */
   debounceQuietMs: number;
   /** The queue is pushed at the latest this long after its first change. */
@@ -50,7 +62,9 @@ export const DEFAULT_SETTINGS: Readonly<PluginSettings> = Object.freeze({
   vaultId: "",
   vaultName: "",
   wrappedVK: "",
+  vaultKeyCommitments: Object.freeze({}) as Record<string, string>,
   rememberUnlock: true,
+  rotationPending: false,
   debounceQuietMs: DEFAULT_DEBOUNCE.quietMs,
   debounceMaxWaitMs: DEFAULT_DEBOUNCE.maxWaitMs,
   excludePatterns: [],
@@ -88,6 +102,7 @@ export function loadSettings(data: unknown): PluginSettings {
   const out: PluginSettings = {
     ...DEFAULT_SETTINGS,
     excludePatterns: [],
+    vaultKeyCommitments: {},
   };
   for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof PluginSettings)[]) {
     const value = d[key];
@@ -95,6 +110,12 @@ export function loadSettings(data: unknown): PluginSettings {
     if (Array.isArray(def)) {
       if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
         (out as unknown as Record<string, unknown>)[key] = [...value];
+      }
+    } else if (typeof def === "object") {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        (out as unknown as Record<string, unknown>)[key] = Object.fromEntries(
+          Object.entries(value).filter(([, v]) => typeof v === "string"),
+        );
       }
     } else if (typeof value === typeof def) {
       (out as unknown as Record<string, unknown>)[key] = value;

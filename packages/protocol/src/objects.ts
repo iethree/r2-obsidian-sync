@@ -53,13 +53,20 @@ export const Keyring = z.object({
 });
 export type Keyring = z.infer<typeof Keyring>;
 
-/** MK wrapped to one device with X-Wing. Stored in AccountDO. */
+/**
+ * MK wrapped to one device with X-Wing. Stored in AccountDO. `pairingProof`
+ * is set on the first wrap an existing device makes for a newly paired one:
+ * an HMAC under the pairing key, so the new device can tell the wrap came
+ * from a device that holds MK and not from the server. Wraps written later
+ * (a passphrase unlock, a rotation) have none.
+ */
 export const DeviceWrap = z.object({
   v: V1,
   deviceId: DeviceId,
   xwingPublicKey: NonEmptyBytes,
   kemCiphertext: NonEmptyBytes,
   wrappedMK: NonEmptyBytes,
+  pairingProof: NonEmptyBytes.optional(),
 });
 export type DeviceWrap = z.infer<typeof DeviceWrap>;
 

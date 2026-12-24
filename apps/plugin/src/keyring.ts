@@ -1,12 +1,16 @@
 // Converts between `@r2os/crypto`'s wrap types, which hold raw bytes, and
-// `@r2os/protocol`'s JSON keyring, which holds unpadded base64url strings.
-// Used when the keyring is created and when it is unlocked. Device wraps get
-// the same treatment in the device pairing card.
+// `@r2os/protocol`'s JSON keyring and device wraps, which hold unpadded
+// base64url strings.
 
-import type { KdfParams, PassphraseWrap } from "@r2os/crypto";
+import type {
+  DeviceWrap as CryptoDeviceWrap,
+  KdfParams,
+  PassphraseWrap,
+} from "@r2os/crypto";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
+  DeviceWrap,
   FORMAT_VERSION,
   Keyring,
 } from "@r2os/protocol";
@@ -55,5 +59,40 @@ export function decodeKeyring(keyring: unknown): DecodedKeyring {
     recoveryWrappedMK: k.recoveryWrappedMK
       ? base64UrlToBytes(k.recoveryWrappedMK)
       : null,
+  };
+}
+
+/** Builds the protocol device wrap, with the pairing proof if given. */
+export function encodeDeviceWrap(
+  wrap: CryptoDeviceWrap,
+  pairingProof?: Uint8Array | null,
+): DeviceWrap {
+  return DeviceWrap.parse({
+    v: FORMAT_VERSION,
+    deviceId: wrap.deviceId,
+    xwingPublicKey: bytesToBase64Url(wrap.xwingPublicKey),
+    kemCiphertext: bytesToBase64Url(wrap.kemCiphertext),
+    wrappedMK: bytesToBase64Url(wrap.wrappedMK),
+    ...(pairingProof ? { pairingProof: bytesToBase64Url(pairingProof) } : {}),
+  } satisfies DeviceWrap);
+}
+
+/** A device wrap with its byte fields decoded. */
+export interface DecodedDeviceWrap {
+  wrap: CryptoDeviceWrap;
+  pairingProof: Uint8Array | null;
+}
+
+/** Validates a protocol device wrap and decodes its byte fields. */
+export function decodeDeviceWrap(value: unknown): DecodedDeviceWrap {
+  const w = DeviceWrap.parse(value);
+  return {
+    wrap: {
+      deviceId: w.deviceId,
+      xwingPublicKey: base64UrlToBytes(w.xwingPublicKey),
+      kemCiphertext: base64UrlToBytes(w.kemCiphertext),
+      wrappedMK: base64UrlToBytes(w.wrappedMK),
+    },
+    pairingProof: w.pairingProof ? base64UrlToBytes(w.pairingProof) : null,
   };
 }

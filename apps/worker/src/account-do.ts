@@ -2,17 +2,21 @@
 
 import type {
   CreatePairingCodeResponse,
+  DeviceInfo,
   DeviceWrap,
   EnrollResponse,
   GetKeyringResponse,
   PutKeyringRequest,
+  RotateKeyringRequest,
   VaultRecord,
 } from "@r2os/protocol";
 import { DurableObject } from "cloudflare:workers";
 import {
   AccountService,
   type AccountApi,
+  type EnrolmentKey,
   type PutKeyringResult,
+  type RotateKeyringResult,
 } from "./account.ts";
 import type { Env } from "./env.ts";
 import { durableObjectSql, systemClock } from "./sql.ts";
@@ -34,8 +38,11 @@ export class AccountDO extends DurableObject<Env> implements AccountApi {
   enrollWithAdminSecret(): Promise<EnrollResponse> {
     return this.#account.enrollWithAdminSecret();
   }
-  enrollWithPairingCode(pairingCode: string): Promise<EnrollResponse | null> {
-    return this.#account.enrollWithPairingCode(pairingCode);
+  enrollWithPairingCode(
+    pairingCode: string,
+    key: EnrolmentKey,
+  ): Promise<EnrollResponse | null> {
+    return this.#account.enrollWithPairingCode(pairingCode, key);
   }
   authenticate(deviceToken: string): Promise<string | null> {
     return this.#account.authenticate(deviceToken);
@@ -48,6 +55,12 @@ export class AccountDO extends DurableObject<Env> implements AccountApi {
   }
   putKeyring(request: PutKeyringRequest): Promise<PutKeyringResult> {
     return this.#account.putKeyring(request);
+  }
+  rotateKeyring(request: RotateKeyringRequest): Promise<RotateKeyringResult> {
+    return this.#account.rotateKeyring(request);
+  }
+  listDevices(): Promise<DeviceInfo[]> {
+    return this.#account.listDevices();
   }
   getDeviceWrap(deviceId: string): Promise<DeviceWrap | null> {
     return this.#account.getDeviceWrap(deviceId);

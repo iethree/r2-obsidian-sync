@@ -5,7 +5,7 @@
 import { type App, PluginSettingTab, Setting } from "obsidian";
 import type R2SyncPlugin from "./main.ts";
 import { DEBOUNCE_LIMITS, isConfigured } from "./settings.ts";
-import { detectSecretStorage } from "./unlock-store.ts";
+import { detectSecretStorage } from "./device-key-store.ts";
 
 export interface SettingsSection {
   /** Unique; registering the same ID again replaces the section. */
@@ -113,7 +113,7 @@ function unlockSection(plugin: R2SyncPlugin): SettingsSection {
         .setName("Remember unlock on this device")
         .setDesc(
           available
-            ? "Keep the key in Obsidian's secret storage so you are not asked for the passphrase on every launch. Locking forgets it."
+            ? "Keep this device's key in Obsidian's secret storage so you are not asked for the passphrase on every launch. Locking forgets it."
             : "This version of Obsidian has no secret storage, so you are asked for the passphrase on every launch.",
         )
         .addToggle((t) =>

@@ -18,6 +18,7 @@ import {
   NonEmptyBytes,
   Seq,
   Timestamp,
+  VaultId,
 } from "./primitives.ts";
 
 // --- Errors -----------------------------------------------------------------
@@ -35,11 +36,20 @@ export type ErrorResponse = z.infer<typeof ErrorResponse>;
 
 /**
  * The first device enrols with `ADMIN_SECRET`; later devices use a one-time
- * pairing code.
+ * pairing code. A pairing enrolment carries the new device's X-Wing public
+ * key and `keyProof`, an HMAC of it under a key derived from the full code
+ * the user typed (the server sees only `pairingCode`, the code's server
+ * part). The device that minted the code checks the proof before it wraps MK
+ * to the key.
  */
 export const EnrollRequest = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("admin"), adminSecret: z.string().min(1) }),
-  z.object({ kind: z.literal("pairing"), pairingCode: z.string().min(1) }),
+  z.object({
+    kind: z.literal("pairing"),
+    pairingCode: z.string().min(1),
+    xwingPublicKey: NonEmptyBytes,
+    keyProof: NonEmptyBytes,
+  }),
 ]);
 export type EnrollRequest = z.infer<typeof EnrollRequest>;
 
@@ -93,6 +103,51 @@ export type PutKeyringResponse = z.infer<typeof PutKeyringResponse>;
 /** 409: `expectedVersion` was stale; this is the stored version. */
 export const KeyringConflictResponse = z.object({ version: KeyringVersion });
 export type KeyringConflictResponse = z.infer<typeof KeyringConflictResponse>;
+
+/**
+ * POST /v1/keyring/rotate: replaces the keyring, every device wrap and every
+ * vault's `wrappedVK` in one transaction, after a new MK was made (plan
+ * §3.2). It applies only if the keyring version equals `expectedVersion`,
+ * `devices` holds exactly one wrap for each device that has a wrap now (with
+ * the same public key), and `vaults` names exactly the vaults in the
+ * registry. Otherwise nothing changes and the response is 409 with error code
+ * `version_mismatch`, `devices_mismatch` or `vaults_mismatch`: re-read and
+ * try again. 200 with the new keyring version.
+ */
+export const RotateKeyringRequest = z.object({
+  expectedVersion: KeyringVersion,
+  keyring: Keyring,
+  devices: z.array(DeviceWrap),
+  vaults: z.array(z.object({ vaultId: VaultId, wrappedVK: NonEmptyBytes })),
+});
+export type RotateKeyringRequest = z.infer<typeof RotateKeyringRequest>;
+
+export const RotateKeyringResponse = z.object({ version: KeyringVersion });
+export type RotateKeyringResponse = z.infer<typeof RotateKeyringResponse>;
+
+// --- GET /v1/devices --------------------------------------------------------
+
+/**
+ * One enrolled device. `pairedBy` is the device whose pairing code it used
+ * (`null` for admin enrolment). `xwingPublicKey` is the key of its wrap if it
+ * has one, otherwise the key it enrolled with, if any; `keyProof` is the
+ * proof it enrolled with. A device that `pairedBy` lists with `hasWrap:
+ * false` is waiting for that device to wrap MK to it.
+ */
+export const DeviceInfo = z.object({
+  deviceId: DeviceId,
+  enrolledVia: z.enum(["admin", "pairing"]),
+  createdAt: Timestamp,
+  pairedBy: DeviceId.nullable(),
+  xwingPublicKey: NonEmptyBytes.nullable(),
+  keyProof: NonEmptyBytes.nullable(),
+  hasWrap: z.boolean(),
+});
+export type DeviceInfo = z.infer<typeof DeviceInfo>;
+
+/** Every enrolled device, oldest first. Revoked devices are gone. */
+export const ListDevicesResponse = z.object({ devices: z.array(DeviceInfo) });
+export type ListDevicesResponse = z.infer<typeof ListDevicesResponse>;
 
 // --- GET/PUT/DELETE /v1/devices/:id -----------------------------------------
 

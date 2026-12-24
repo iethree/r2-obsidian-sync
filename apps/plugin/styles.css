@@ -135,3 +135,7 @@
     max-height: 45vh;
   }
 }
+
+.r2os-warning .setting-item-name {
+  color: var(--text-warning);
+}

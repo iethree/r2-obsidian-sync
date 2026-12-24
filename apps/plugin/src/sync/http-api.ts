@@ -21,7 +21,7 @@ import {
 import { ApiError, type GcApiClient, type PushCommitResult } from "./api.ts";
 
 export interface HttpRequest {
-  method: "GET" | "POST" | "PUT";
+  method: "GET" | "POST" | "PUT" | "DELETE";
   url: string;
   headers: Record<string, string>;
   body?: string | Uint8Array<ArrayBuffer>;

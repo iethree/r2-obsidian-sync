@@ -12,6 +12,8 @@ export const routes = {
   enroll: () => `${API_PREFIX}/enroll`,
   pairingCodes: () => `${API_PREFIX}/pairing-codes`,
   keyring: () => `${API_PREFIX}/keyring`,
+  rotateKeyring: () => `${API_PREFIX}/keyring/rotate`,
+  devices: () => `${API_PREFIX}/devices`,
   device: (deviceId: string) =>
     `${API_PREFIX}/devices/${DeviceId.parse(deviceId)}`,
   vaults: () => `${API_PREFIX}/vaults`,

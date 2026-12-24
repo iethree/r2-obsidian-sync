@@ -35,6 +35,24 @@ frame either way, so changing the setting does not break old chunks.
 **Recovery key:** 32 random bytes plus a 3-byte checksum, printed as base32
 in 14 groups of 4 characters.
 
+**Vault key commitment:** `HKDF(VK, "r2os/v1/vk-commit")`. It is public and
+does not change when MK is rotated, so a device can check that a VK it got
+through a device wrap (which the server could forge) is the one it had.
+
+**Pairing** (`src/pairing.ts`): the code is the server's 10 Crockford base32
+characters plus 10 secret ones, shown as `XXXXX-XXXXX-XXXXX-XXXXX` and read
+case-insensitively. Only the server part goes to the server. The pairing key
+is `K = HKDF(serverPart | secret, "r2os/v1/pairing/key")`. The new device
+sends `HMAC(K, lp("r2os/v1/pairing/device-key") | lp(publicKey))`. The
+existing device stores its wrap with
+`HMAC(K, lp("r2os/v1/pairing/wrap") | lp(deviceId) | lp(publicKey) | lp(kemCiphertext) | lp(wrappedMK))`.
+The fingerprint shown on both devices is base32 of the first 5 bytes of
+`SHA-256("r2os/v1/pairing/fingerprint" | publicKey)`.
+
+**Rotation:** `rewrapMasterKeyWithPassphrase` derives the passphrase KEK once,
+checks it opens the old wrap, and seals the new MK with the same KDF
+parameters.
+
 **X-Wing:** this package uses `ml_kem768_x25519` from `@noble/post-quantum`.
 It matches draft-connolly-cfrg-xwing-kem-11: `src/xwing.test.ts` passes the
 draft's Appendix C vectors (`src/testdata/`).

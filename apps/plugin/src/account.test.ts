@@ -1,13 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { DecryptionError, newKdfParams } from "@r2os/crypto";
 import {
-  EnrollRequest,
-  Keyring,
-  PutKeyringRequest,
-  routes,
-  VaultRecord,
-} from "@r2os/protocol";
-import {
   AccountClient,
   AccountExistsError,
   createAccount,
@@ -22,78 +15,15 @@ import {
   WrongPassphraseError,
 } from "./account.ts";
 import { ApiError } from "./sync/api.ts";
-import type { HttpRequest, HttpResponse } from "./sync/http-api.ts";
+import {
+  FAKE_ADMIN_SECRET,
+  FAKE_SERVER_URL,
+  FakeAccountServer,
+} from "./testing/fake-account-server.ts";
 
-const SERVER = "https://sync.example.test";
-const ADMIN = "admin-secret";
+const SERVER = FAKE_SERVER_URL;
+const ADMIN = FAKE_ADMIN_SECRET;
 const cheap = () => newKdfParams({ m: 64, t: 1, p: 1 });
-
-/** The account routes of the Worker, in memory, as an HttpTransport. */
-class FakeAccountServer {
-  tokens = new Set<string>();
-  pairingCodes = new Set<string>();
-  keyring: { version: number; keyring: Keyring | null } = {
-    version: 0,
-    keyring: null,
-  };
-  vaults: VaultRecord[] = [];
-  requests: HttpRequest[] = [];
-  private n = 0;
-
-  transport = async (req: HttpRequest): Promise<HttpResponse> => {
-    this.requests.push(req);
-    expect(req.url.startsWith(SERVER)).toBe(true);
-    const path = req.url.slice(SERVER.length);
-    const body =
-      typeof req.body === "string" ? JSON.parse(req.body) : undefined;
-    const reply = (status: number, value: unknown) => ({
-      status,
-      body: new TextEncoder().encode(JSON.stringify(value)),
-    });
-    const error = (status: number, code: string) =>
-      reply(status, { error: { code, message: code } });
-    if (req.method === "POST" && path === routes.enroll()) {
-      const r = EnrollRequest.parse(body);
-      const ok =
-        r.kind === "admin"
-          ? r.adminSecret === ADMIN
-          : this.pairingCodes.delete(r.pairingCode);
-      if (!ok)
-        return error(
-          401,
-          r.kind === "admin" ? "invalid_admin_secret" : "invalid_pairing_code",
-        );
-      const deviceToken = `token-${++this.n}`;
-      this.tokens.add(deviceToken);
-      return reply(201, {
-        deviceId: `device-${String(this.n).padStart(6, "0")}`,
-        deviceToken,
-      });
-    }
-    const token = req.headers.Authorization?.replace(/^Bearer /, "");
-    if (!token || !this.tokens.has(token)) return error(401, "unauthorized");
-    if (path === routes.keyring() && req.method === "GET")
-      return reply(200, this.keyring);
-    if (path === routes.keyring() && req.method === "PUT") {
-      const r = PutKeyringRequest.parse(body);
-      if (r.expectedVersion !== this.keyring.version) {
-        return reply(409, { version: this.keyring.version });
-      }
-      this.keyring = { version: this.keyring.version + 1, keyring: r.keyring };
-      return reply(200, { version: this.keyring.version });
-    }
-    if (path === routes.vaults() && req.method === "GET")
-      return reply(200, { vaults: this.vaults });
-    if (path === routes.vaults() && req.method === "POST") {
-      const r = VaultRecord.parse(body);
-      if (this.vaults.some((v) => v.vaultId === r.vaultId))
-        return error(409, "vault_exists");
-      this.vaults.push(r);
-      return reply(201, r);
-    }
-    return error(404, "not_found");
-  };
-}
 
 let server: FakeAccountServer;
 
@@ -127,20 +57,30 @@ describe("enrolment", () => {
       code: "invalid_admin_secret",
     });
     await expect(
-      anon.enroll({ kind: "pairing", pairingCode: "XXXX" }),
+      anon.enroll({
+        kind: "pairing",
+        pairingCode: "XXXX",
+        xwingPublicKey: "AQID",
+        keyProof: "BAUG",
+      }),
     ).rejects.toMatchObject({
       code: "invalid_pairing_code",
     });
   });
 
   test("with a pairing code", async () => {
-    server.pairingCodes.add("ABCD-EFGH");
+    const code = server.mintPairingCode("device-000099");
     const anon = new AccountClient(SERVER, server.transport);
     const res = await anon.enroll({
       kind: "pairing",
-      pairingCode: "ABCD-EFGH",
+      pairingCode: code,
+      xwingPublicKey: "AQID",
+      keyProof: "BAUG",
     });
     expect(server.tokens.has(res.deviceToken)).toBe(true);
+    expect(server.devices.get(res.deviceId)).toMatchObject({
+      pairedBy: "device-000099",
+    });
   });
 
   test("authenticated calls need a token", async () => {

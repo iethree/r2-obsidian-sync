@@ -32,9 +32,23 @@ import {
 } from "../../../apps/plugin/src/sync/gc.ts";
 import { ManualClock } from "../../../apps/plugin/src/sync/testing/manual-clock.ts";
 import { MemoryVault } from "../../../apps/plugin/src/sync/testing/memory-vault.ts";
+import { parseRecoveryKey, unwrapMasterKeyWithRecoveryKey } from "@r2os/crypto";
 import {
-  AccountApiError,
-  AccountClient,
+  AccountClient as PluginAccountClient,
+  listRemoteVaults,
+  openVaultKey,
+  unlockAccount,
+} from "../../../apps/plugin/src/account.ts";
+import {
+  checkVaultKey,
+  createPairingOffer,
+  enrollWithPairingCode,
+  prepareRotation,
+  unlockWithDeviceKey,
+} from "../../../apps/plugin/src/devices.ts";
+import { decodeKeyring } from "../../../apps/plugin/src/keyring.ts";
+import {
+  accountClient,
   createAccount,
   createVault,
   type EnrolledDevice,
@@ -74,7 +88,7 @@ async function addDevice(
   existing: EnrolledDevice,
   options: { files?: MemoryVault; checkpointInterval?: number } = {},
 ): Promise<Device> {
-  const account = await pairDevice(worker, existing, PASSPHRASE);
+  const account = await pairDevice(worker, existing);
   const vault = await openVault(account, VAULT_NAME);
   return Device.create({ worker, account, vault, clock, ...options });
 }
@@ -124,7 +138,7 @@ describe("setup", () => {
   test("enrolment, keyring and vault registry give both devices the vault's keys", async () => {
     const first = await createAccount(worker, PASSPHRASE);
     const created = await createVault(first, VAULT_NAME);
-    const second = await pairDevice(worker, first, PASSPHRASE);
+    const second = await pairDevice(worker, first);
     const opened = await openVault(second, VAULT_NAME);
 
     expect(second.deviceId).not.toBe(first.deviceId);
@@ -133,10 +147,10 @@ describe("setup", () => {
     expect(opened.keys).toEqual(created.keys);
 
     // A pairing code works once.
-    const code = await first.client.createPairingCode();
-    await new AccountClient(worker).enrollWithPairingCode(code);
+    const { code } = await createPairingOffer(first.client);
+    await enrollWithPairingCode(BASE_URL, worker.transport(), code);
     await expect(
-      new AccountClient(worker).enrollWithPairingCode(code),
+      enrollWithPairingCode(BASE_URL, worker.transport(), code),
     ).rejects.toMatchObject({ status: 401, code: "invalid_pairing_code" });
   });
 });
@@ -613,7 +627,7 @@ describe("a revoked device", () => {
     await a.write("shared.md", "shared");
     await a.sync();
     await b.sync();
-    const unusedCode = await b.account.client.createPairingCode();
+    const unused = await createPairingOffer(b.account.client);
 
     await a.account.client.deleteDevice(b.id);
 
@@ -641,12 +655,10 @@ describe("a revoked device", () => {
       b.api.getChunk(vault.vaultId, "a".repeat(52)),
     ).rejects.toMatchObject(rejected);
     // Its wrap is gone, and so are the pairing codes it minted.
-    await expect(a.account.client.getDevice(b.id)).rejects.toMatchObject({
-      status: 404,
-    });
+    expect(await a.account.client.getDevice(b.id)).toBeNull();
     await expect(
-      new AccountClient(worker).enrollWithPairingCode(unusedCode),
-    ).rejects.toBeInstanceOf(AccountApiError);
+      enrollWithPairingCode(BASE_URL, worker.transport(), unused.code),
+    ).rejects.toMatchObject({ status: 401, code: "invalid_pairing_code" });
 
     // The other device carries on.
     const head = await worker.head(vault.vaultId);
@@ -654,5 +666,146 @@ describe("a revoked device", () => {
     await a.sync();
     expect(await worker.head(vault.vaultId)).toBe(head + 1);
     expect(a.vault.snapshot()).toEqual({ "shared.md": "still syncing" });
+  });
+});
+
+describe("pairing, revocation and master key rotation", () => {
+  test("a paired device needs no passphrase; after a revocation the key rotates without re-encrypting anything", async () => {
+    const first = await createAccount(worker, PASSPHRASE);
+    const vault = await createVault(first, VAULT_NAME);
+    const a = await Device.create({ worker, account: first, vault, clock });
+
+    // Pairing: b and c get MK from a, with no passphrase.
+    const pairedB = await pairDevice(worker, first);
+    expect(pairedB.fingerprint).toMatch(/^[A-Z2-7]{4}-[A-Z2-7]{4}$/);
+    expect(pairedB.mk).toEqual(first.mk);
+    const b = await Device.create({
+      worker,
+      account: pairedB,
+      vault: await openVault(pairedB, VAULT_NAME),
+      clock,
+    });
+    const c = await addDevice(first);
+    expect(
+      requestsBy(b, (p) => p.startsWith("/v1/keyring")).length +
+        requestsBy(c, (p) => p.startsWith("/v1/keyring")).length,
+    ).toBe(0);
+    const devices = await first.client.listDevices();
+    expect(devices.map((d) => [d.deviceId, d.pairedBy, d.hasWrap])).toEqual([
+      [a.id, null, true],
+      [b.id, a.id, true],
+      [c.id, a.id, true],
+    ]);
+
+    await a.write("notes.md", "before");
+    await a.sync();
+    await b.sync();
+    await c.sync();
+    expect(c.vault.snapshot()).toEqual({ "notes.md": "before" });
+
+    // What a device stored when it got the vault key from a source the
+    // server cannot forge.
+    const commitment = checkVaultKey(
+      openVaultKey(first.mk, (await first.client.listVaults())[0]!),
+      undefined,
+      "trusted",
+    );
+    const objectsBefore = [...worker.bucket.objects.keys()].sort();
+    const headBefore = await worker.head(vault.vaultId);
+
+    // Revocation: c's token and wrap go at once.
+    await first.client.deleteDevice(c.id);
+    await expect(c.account.client.listVaults()).rejects.toMatchObject({
+      status: 401,
+    });
+
+    // The rotate route refuses stale requests with a reason.
+    const { version, keyring } = await first.client.getKeyring();
+    const stale = {
+      expectedVersion: version,
+      keyring: keyring!,
+      devices: [],
+      vaults: [],
+    };
+    for (const [request, code] of [
+      [{ ...stale, expectedVersion: version - 1 }, "version_mismatch"],
+      [stale, "devices_mismatch"],
+    ] as const) {
+      expect(await first.client.rotateKeyring(request)).toEqual({
+        ok: false,
+        code,
+      });
+    }
+
+    // Rotation, while another device pairs and then another vault appears:
+    // its first two attempts get 409 (after the two refused above) and are
+    // rebuilt from fresh lists.
+    const transport = worker.transport();
+    let attempt = 0;
+    const racing = new PluginAccountClient(
+      BASE_URL,
+      async (req) => {
+        if (req.url.endsWith("/v1/keyring/rotate")) {
+          attempt++;
+          if (attempt === 1) await pairDevice(worker, first);
+          if (attempt === 2) await createVault(pairedB, "Late");
+        }
+        return transport(req);
+      },
+      first.deviceToken,
+    );
+    const prepared = await prepareRotation(racing, PASSPHRASE, {
+      kind: "new",
+    });
+    const result = await prepared.commit();
+    expect(
+      worker.requests
+        .filter((r) => r.path === "/v1/keyring/rotate")
+        .map((r) => r.status),
+    ).toEqual([409, 409, 409, 409, 200]);
+    expect(result.devices).toBe(3); // a, b and the device paired meanwhile
+    expect(result.vaults).toHaveLength(2);
+
+    // Every remaining device, the passphrase and the new recovery key open
+    // the new MK.
+    for (const d of [first, pairedB]) {
+      expect(await unlockWithDeviceKey(d.client, d.deviceId, d.seed)).toEqual(
+        result.mk,
+      );
+    }
+    expect(await unlockAccount(first.client, PASSPHRASE)).toEqual(result.mk);
+    const rotated = decodeKeyring((await first.client.getKeyring()).keyring);
+    expect(
+      unwrapMasterKeyWithRecoveryKey(
+        rotated.recoveryWrappedMK!,
+        parseRecoveryKey(prepared.newRecoveryKey!),
+      ),
+    ).toEqual(result.mk);
+    expect(() =>
+      unwrapMasterKeyWithRecoveryKey(
+        rotated.recoveryWrappedMK!,
+        parseRecoveryKey(first.recoveryKey),
+      ),
+    ).toThrow();
+
+    // The revoked device's MK opens none of the rewrapped vault keys.
+    expect(await listRemoteVaults(first.client, c.account.mk)).toEqual([]);
+
+    // Vault keys did not change: the commitment still matches, nothing in R2
+    // or the commit log was rewritten, and syncing carries on.
+    const record = (await first.client.listVaults()).find(
+      (r) => r.vaultId === vault.vaultId,
+    )!;
+    const vk = openVaultKey(result.mk, record);
+    expect(checkVaultKey(vk, commitment, "device-wrap")).toBe(commitment);
+    expect(
+      (await openVault({ ...pairedB, mk: result.mk }, VAULT_NAME)).keys,
+    ).toEqual(vault.keys);
+    expect([...worker.bucket.objects.keys()].sort()).toEqual(objectsBefore);
+    expect(await worker.head(vault.vaultId)).toBe(headBefore);
+    await a.write("notes.md", "after");
+    await a.sync();
+    await b.sync();
+    expect(b.vault.snapshot()).toEqual({ "notes.md": "after" });
   });
 });

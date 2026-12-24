@@ -7,13 +7,20 @@ import {
   GetDeviceResponse,
   GetKeyringResponse,
   KeyringConflictResponse,
+  ListDevicesResponse,
   ListVaultsResponse,
   PutKeyringResponse,
+  RotateKeyringResponse,
   routes,
 } from "@r2os/protocol";
 import { PAIRING_CODE_TTL_MS } from "./account.ts";
 import { handleRequest } from "./app.ts";
-import { deviceWrap, keyring, vaultRecord } from "./fixtures.test-helpers.ts";
+import {
+  deviceWrap,
+  enrolmentKey,
+  keyring,
+  vaultRecord,
+} from "./fixtures.test-helpers.ts";
 import { MAX_JSON_BODY_BYTES } from "./http.ts";
 import { testServices, type TestServices } from "./services.test-helpers.ts";
 import { FakeClock } from "./sqlite.test-helpers.ts";
@@ -77,7 +84,7 @@ async function mintPairingCode(token: string): Promise<string> {
 
 function enrollWithCode(pairingCode: string) {
   return call("POST", routes.enroll(), {
-    body: { kind: "pairing", pairingCode },
+    body: { kind: "pairing", pairingCode, ...enrolmentKey },
   });
 }
 
@@ -386,6 +393,126 @@ describe("devices", () => {
       token: first.deviceToken,
     });
     await expectError(await enrollWithCode(code), 401, "invalid_pairing_code");
+  });
+});
+
+describe("GET /v1/devices", () => {
+  test("lists every device, with the key a paired device enrolled with", async () => {
+    const first = await enrollAdmin();
+    const response = await enrollWithCode(
+      await mintPairingCode(first.deviceToken),
+    );
+    const second = EnrollResponse.parse(await response.json());
+    const list = await call("GET", routes.devices(), {
+      token: first.deviceToken,
+    });
+    expect(list.status).toBe(200);
+    const { devices } = ListDevicesResponse.parse(await list.json());
+    expect(devices).toMatchObject([
+      { deviceId: first.deviceId, enrolledVia: "admin", pairedBy: null },
+      {
+        deviceId: second.deviceId,
+        enrolledVia: "pairing",
+        pairedBy: first.deviceId,
+        ...enrolmentKey,
+        hasWrap: false,
+      },
+    ]);
+  });
+
+  test("needs a token", async () => {
+    await expectError(await call("GET", routes.devices()), 401, "unauthorized");
+  });
+
+  test("a pairing enrolment without a key is rejected", async () => {
+    const first = await enrollAdmin();
+    const pairingCode = await mintPairingCode(first.deviceToken);
+    await expectError(
+      await call("POST", routes.enroll(), {
+        body: { kind: "pairing", pairingCode },
+      }),
+      400,
+      "invalid_request",
+    );
+  });
+});
+
+describe("POST /v1/keyring/rotate", () => {
+  test("applies, then 409s with the reason when anything is stale", async () => {
+    const { deviceId, deviceToken: token } = await enrollAdmin();
+    await call("PUT", routes.keyring(), {
+      token,
+      body: { expectedVersion: 0, keyring: keyring() },
+    });
+    await call("PUT", routes.device(deviceId), {
+      token,
+      body: deviceWrap(deviceId),
+    });
+    await call("POST", routes.vaults(), {
+      token,
+      body: vaultRecord("vault_0123456789"),
+    });
+    const request = {
+      expectedVersion: 1,
+      keyring: keyring("Ag"),
+      devices: [{ ...deviceWrap(deviceId), wrappedMK: "Aw" }],
+      vaults: [{ vaultId: "vault_0123456789", wrappedVK: "BA" }],
+    };
+
+    await expectError(
+      await call("POST", routes.rotateKeyring(), {
+        token,
+        body: { ...request, expectedVersion: 0 },
+      }),
+      409,
+      "version_mismatch",
+    );
+    await expectError(
+      await call("POST", routes.rotateKeyring(), {
+        token,
+        body: { ...request, devices: [] },
+      }),
+      409,
+      "devices_mismatch",
+    );
+    await expectError(
+      await call("POST", routes.rotateKeyring(), {
+        token,
+        body: { ...request, vaults: [] },
+      }),
+      409,
+      "vaults_mismatch",
+    );
+
+    const ok = await call("POST", routes.rotateKeyring(), {
+      token,
+      body: request,
+    });
+    expect(ok.status).toBe(200);
+    expect(RotateKeyringResponse.parse(await ok.json())).toEqual({
+      version: 2,
+    });
+    const vaults = ListVaultsResponse.parse(
+      await (await call("GET", routes.vaults(), { token })).json(),
+    );
+    expect(vaults.vaults[0]!.wrappedVK).toBe("BA");
+    expect(
+      GetDeviceResponse.parse(
+        await (await call("GET", routes.device(deviceId), { token })).json(),
+      ).wrappedMK,
+    ).toBe("Aw");
+  });
+
+  test("rejects a malformed request", async () => {
+    const { deviceToken: token } = await enrollAdmin();
+    await expectError(
+      await call("POST", routes.rotateKeyring(), {
+        token,
+        body: { expectedVersion: 1, keyring: keyring() },
+      }),
+      400,
+      "invalid_request",
+    );
   });
 });
 

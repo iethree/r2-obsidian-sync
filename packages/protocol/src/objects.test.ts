@@ -107,6 +107,7 @@ describe("DeviceWrap", () => {
 
   test("accepts a wrap", () => {
     accepts(DeviceWrap, wrap);
+    accepts(DeviceWrap, { ...wrap, pairingProof: bytes });
   });
 
   test("rejects missing or malformed fields", () => {

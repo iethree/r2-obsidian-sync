@@ -24,16 +24,23 @@ import {
 import {
   base64UrlToBytes,
   bytesToBase64Url,
+  CreatePairingCodeResponse,
   CreateVaultResponse,
+  type DeviceInfo,
+  type DeviceWrap,
   type EnrollRequest,
   EnrollResponse,
   ErrorResponse,
   FORMAT_VERSION,
+  GetDeviceResponse,
   GetKeyringResponse,
   type Keyring,
   KeyringConflictResponse,
+  ListDevicesResponse,
   ListVaultsResponse,
   PutKeyringResponse,
+  type RotateKeyringRequest,
+  RotateKeyringResponse,
   routes,
   type VaultRecord,
 } from "@r2os/protocol";
@@ -112,6 +119,49 @@ export class AccountClient {
       };
     }
     return { ok: true, version: json(res, PutKeyringResponse).version };
+  }
+
+  /**
+   * `POST /v1/keyring/rotate`. `{ok: false}` with the error code
+   * (`version_mismatch`, `devices_mismatch` or `vaults_mismatch`) on a 409.
+   */
+  async rotateKeyring(
+    request: RotateKeyringRequest,
+  ): Promise<{ ok: true; version: number } | { ok: false; code: string }> {
+    const res = await this.send("POST", routes.rotateKeyring(), request);
+    if (res.status === 409) {
+      return { ok: false, code: parse(res, ErrorResponse).error.code };
+    }
+    return { ok: true, version: json(res, RotateKeyringResponse).version };
+  }
+
+  /** `POST /v1/pairing-codes`: the server part of a new pairing code. */
+  async createPairingCode(): Promise<CreatePairingCodeResponse> {
+    return json(
+      await this.send("POST", routes.pairingCodes()),
+      CreatePairingCodeResponse,
+    );
+  }
+
+  async listDevices(): Promise<DeviceInfo[]> {
+    return json(await this.send("GET", routes.devices()), ListDevicesResponse)
+      .devices;
+  }
+
+  /** The device's wrap; `null` if it has none (404). */
+  async getDevice(deviceId: string): Promise<DeviceWrap | null> {
+    const res = await this.send("GET", routes.device(deviceId));
+    if (res.status === 404) return null;
+    return json(res, GetDeviceResponse);
+  }
+
+  async putDevice(wrap: DeviceWrap): Promise<void> {
+    ok(await this.send("PUT", routes.device(wrap.deviceId), wrap));
+  }
+
+  /** Revokes a device: its token, its wrap and its pairing codes. */
+  async deleteDevice(deviceId: string): Promise<void> {
+    ok(await this.send("DELETE", routes.device(deviceId)));
   }
 
   async listVaults(): Promise<VaultRecord[]> {

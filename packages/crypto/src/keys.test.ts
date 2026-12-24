@@ -14,10 +14,12 @@ import {
   HKDF_INFO,
   hkdfSha256,
   parseRecoveryKey,
+  rewrapMasterKeyWithPassphrase,
   unwrapMasterKeyForDevice,
   unwrapMasterKeyWithPassphrase,
   unwrapMasterKeyWithRecoveryKey,
   unwrapVaultKey,
+  vaultKeyCommitment,
   wrapMasterKeyForDevice,
   wrapMasterKeyWithPassphrase,
   wrapMasterKeyWithRecoveryKey,
@@ -176,6 +178,21 @@ describe("MK under the passphrase", () => {
     }
   });
 
+  test("rewrapping keeps the KDF parameters and returns the old MK", async () => {
+    const oldMk = generateMasterKey();
+    const newMk = generateMasterKey();
+    const wrap = await wrapMasterKeyWithPassphrase(oldMk, "pw", cheapKdf());
+    const rewrapped = await rewrapMasterKeyWithPassphrase(wrap, "pw", newMk);
+    expect(rewrapped.mk).toEqual(oldMk);
+    expect(rewrapped.wrap.kdf).toEqual(wrap.kdf);
+    expect(await unwrapMasterKeyWithPassphrase(rewrapped.wrap, "pw")).toEqual(
+      newMk,
+    );
+    await expect(
+      rewrapMasterKeyWithPassphrase(wrap, "wrong", newMk),
+    ).rejects.toThrow(DecryptionError);
+  });
+
   test("refuses out-of-range KDF parameters before running Argon2id", async () => {
     const wrap = await wrapMasterKeyWithPassphrase(
       generateMasterKey(),
@@ -320,6 +337,58 @@ describe("VK under MK", () => {
     expect(() => unwrapMasterKeyWithRecoveryKey(wrapped, mk)).toThrow(
       DecryptionError,
     );
+  });
+});
+
+describe("vault key commitment", () => {
+  test("is HKDF(VK, r2os/v1/vk-commit), distinct from the subkeys", () => {
+    const vk = generateVaultKey();
+    const c = vaultKeyCommitment(vk);
+    expect(c).toEqual(hkdfSha256(vk, "r2os/v1/vk-commit"));
+    expect(vaultKeyCommitment(vk)).toEqual(c);
+    expect(vaultKeyCommitment(generateVaultKey())).not.toEqual(c);
+    const sub = deriveVaultSubkeys(vk);
+    for (const k of [sub.content, sub.meta, sub.id, vk]) {
+      expect(k).not.toEqual(c);
+    }
+  });
+});
+
+describe("master key rotation", () => {
+  test("rewraps every slot under a new MK; VKs and data keys stay the same", async () => {
+    const mk = generateMasterKey();
+    const kdf = cheapKdf();
+    const recovery = generateRecoveryKey();
+    const pw = await wrapMasterKeyWithPassphrase(mk, "pw", kdf);
+    const vk = generateVaultKey();
+    const wrappedVK = wrapVaultKey(mk, "v1", vk);
+    const kept = generateDeviceKeyPair();
+    const revoked = generateDeviceKeyPair();
+    const revokedWrap = wrapMasterKeyForDevice(mk, "old", revoked.publicKey);
+
+    const mk2 = generateMasterKey();
+    const pw2 = await rewrapMasterKeyWithPassphrase(pw, "pw", mk2);
+    const rec2 = wrapMasterKeyWithRecoveryKey(mk2, recovery);
+    const dev2 = wrapMasterKeyForDevice(mk2, "kept", kept.publicKey);
+    const vk2 = wrapVaultKey(
+      mk2,
+      "v1",
+      unwrapVaultKey(pw2.mk, "v1", wrappedVK),
+    );
+
+    expect(await unwrapMasterKeyWithPassphrase(pw2.wrap, "pw")).toEqual(mk2);
+    expect(unwrapMasterKeyWithRecoveryKey(rec2, recovery)).toEqual(mk2);
+    expect(unwrapMasterKeyForDevice(dev2, kept.seed)).toEqual(mk2);
+    expect(unwrapVaultKey(mk2, "v1", vk2)).toEqual(vk);
+    expect(vaultKeyCommitment(unwrapVaultKey(mk2, "v1", vk2))).toEqual(
+      vaultKeyCommitment(vk),
+    );
+
+    // The revoked device still holds the old MK, which opens none of the new
+    // wraps.
+    const oldMk = unwrapMasterKeyForDevice(revokedWrap, revoked.seed);
+    expect(() => unwrapVaultKey(oldMk, "v1", vk2)).toThrow(DecryptionError);
+    expect(oldMk).not.toEqual(mk2);
   });
 });
 

@@ -14,8 +14,24 @@ import {
 import {
   deriveVaultSubkeys,
   DecryptionError,
+  generateDeviceKeyPair,
   type VaultSubkeys,
 } from "@r2os/crypto";
+import {
+  type DeviceKeyStore,
+  detectSecretStorage,
+  SecretStorageDeviceKeyStore,
+} from "./device-key-store.ts";
+import {
+  checkVaultKey,
+  type PreparedRotation,
+  registerDeviceKey,
+  type RotationResult,
+  type UnlockSource,
+  unlockWithDeviceKey,
+  UnverifiedUnlockError,
+  VaultKeyMismatchError,
+} from "./devices.ts";
 import {
   AccountClient,
   headSocketUrl,
@@ -48,13 +64,8 @@ import {
 } from "./ui/history-modal.ts";
 import { retentionSection } from "./ui/retention-section.ts";
 import { SetupModal } from "./ui/setup-modal.ts";
+import { devicesSection } from "./ui/devices-section.ts";
 import { UnlockModal } from "./ui/unlock-modal.ts";
-import {
-  detectSecretStorage,
-  SecretStorageUnlockStore,
-  type UnlockStore,
-  unlockSecretId,
-} from "./unlock-store.ts";
 import { ObsidianVaultAdapter } from "./vault-adapter.ts";
 
 /** Fallback pull interval (plan §6.3). */
@@ -89,6 +100,7 @@ export default class R2SyncPlugin extends Plugin {
       this.registerSettingsSection(section);
     }
     this.registerSettingsSection(retentionSection(this));
+    this.registerSettingsSection(devicesSection(this));
 
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("mod-clickable");
@@ -212,11 +224,23 @@ export default class R2SyncPlugin extends Plugin {
     };
   }
 
-  get unlockStore(): UnlockStore {
-    return new SecretStorageUnlockStore(
+  /** Where this device's X-Wing seed is remembered between launches. */
+  get deviceKeyStore(): DeviceKeyStore {
+    return new SecretStorageDeviceKeyStore(
       detectSecretStorage(this.app),
-      unlockSecretId(this.settings.serverUrl, this.settings.deviceId),
+      this.settings.serverUrl,
+      this.settings.deviceId,
     );
+  }
+
+  /** Whether "remember unlock" is on and this device can do it. */
+  get remembersUnlock(): boolean {
+    return this.settings.rememberUnlock && this.deviceKeyStore.available;
+  }
+
+  /** A copy of the master key while unlocked, for pairing a new device. */
+  masterKey(): Uint8Array | null {
+    return this.mk ? this.mk.slice() : null;
   }
 
   accountClient(): AccountClient {
@@ -388,24 +412,71 @@ export default class R2SyncPlugin extends Plugin {
       this.refreshStatus();
       return;
     }
-    const store = this.unlockStore;
-    const remembered =
-      this.settings.rememberUnlock && store.available
-        ? await store.load()
-        : null;
-    if (remembered) {
-      try {
-        await this.unlockWith(remembered);
-        return;
-      } catch (e) {
-        // The master key changed (or the secret is corrupt): forget it.
-        if (e instanceof DecryptionError) await store.clear();
-        else console.error("r2os: unlock failed", e);
-      } finally {
-        remembered.fill(0);
-      }
+    if (this.remembersUnlock) {
+      if (await this.migrateLegacyUnlock()) return;
+      if (await this.unlockFromDeviceKey()) return;
     }
     this.promptUnlock();
+  }
+
+  /**
+   * Unlocks with this device's seed and its wrap on the server. Returns false
+   * if that is not possible, so the caller asks for the passphrase.
+   */
+  private async unlockFromDeviceKey(): Promise<boolean> {
+    const store = this.deviceKeyStore;
+    const seed = await store.load();
+    if (!seed) return false;
+    let mk: Uint8Array | null = null;
+    try {
+      mk = await unlockWithDeviceKey(
+        this.accountClient(),
+        this.settings.deviceId,
+        seed,
+      );
+      if (!mk) return false; // No wrap on the server: the passphrase makes one.
+      await this.unlockWith(mk, "device-wrap");
+      return true;
+    } catch (e) {
+      if (e instanceof VaultKeyMismatchError) {
+        new Notice(e.message, 0);
+      } else if (e instanceof DecryptionError) {
+        // The wrap is for another key, or its MK opens nothing: forget the
+        // seed, and the passphrase unlock registers a fresh key.
+        await store.clear();
+      } else if (!(e instanceof UnverifiedUnlockError)) {
+        console.error("r2os: unlock with the device key failed", e);
+      }
+      return false;
+    } finally {
+      seed.fill(0);
+      mk?.fill(0);
+    }
+  }
+
+  /**
+   * Moves an install that kept MK itself in secret storage (before device
+   * wraps) over: unlocks with that MK, which came from this device's own
+   * storage and so is trusted, registers a device key, and deletes the stored
+   * MK. Returns true if it unlocked.
+   */
+  private async migrateLegacyUnlock(): Promise<boolean> {
+    const store = this.deviceKeyStore;
+    const legacy = await store.loadLegacyMasterKey();
+    if (!legacy) return false;
+    try {
+      const registered = await this.unlockWith(legacy, "trusted");
+      // Keep the old secret until the device key is registered, so a failed
+      // request does not cost the user a passphrase prompt.
+      if (registered) await store.clearLegacyMasterKey();
+      return true;
+    } catch (e) {
+      if (e instanceof DecryptionError) await store.clearLegacyMasterKey();
+      else console.error("r2os: unlock failed", e);
+      return false;
+    } finally {
+      legacy.fill(0);
+    }
   }
 
   openSetup(): void {
@@ -419,11 +490,19 @@ export default class R2SyncPlugin extends Plugin {
 
   /**
    * Opens the vault with the master key and starts syncing. Throws
-   * `DecryptionError` if the key does not open the vault. The plugin keeps
-   * its own copy of the key, so the caller may wipe `mk` afterwards.
+   * `DecryptionError` if the key does not open the vault. For a
+   * `device-wrap` unlock, also throws `VaultKeyMismatchError` or
+   * `UnverifiedUnlockError` unless the vault key matches its stored
+   * commitment. A `trusted` unlock records the commitment and, if "remember
+   * unlock" is on, wraps MK to this device's key; it returns whether that
+   * worked. The plugin keeps its own copy of the key, so the caller may wipe
+   * `mk` afterwards.
    */
-  async unlockWith(mk: Uint8Array): Promise<void> {
-    const keys = await this.vaultSubkeys(mk);
+  async unlockWith(
+    mk: Uint8Array,
+    source: UnlockSource = "trusted",
+  ): Promise<boolean> {
+    const keys = await this.vaultSubkeys(mk, source);
     this.stopSession();
     try {
       await this.startSession(keys);
@@ -435,8 +514,46 @@ export default class R2SyncPlugin extends Plugin {
       this.mk?.fill(0);
       this.mk = mk.slice();
     }
-    const store = this.unlockStore;
-    if (this.settings.rememberUnlock && store.available) await store.save(mk);
+    return source === "trusted" ? this.rememberDeviceKey(mk) : true;
+  }
+
+  /**
+   * Wraps MK to this device's X-Wing key (made now if there is none) and
+   * keeps the seed in secret storage. Does nothing unless "remember unlock"
+   * is on. Returns false if that is off or the request failed.
+   */
+  private async rememberDeviceKey(mk: Uint8Array): Promise<boolean> {
+    if (!this.remembersUnlock) return false;
+    const store = this.deviceKeyStore;
+    let seed = await store.load();
+    try {
+      // Save a new seed before its wrap exists: a wrap whose seed was lost
+      // could never be opened.
+      if (!seed) {
+        seed = generateDeviceKeyPair().seed;
+        await store.save(seed);
+      }
+      await registerDeviceKey(
+        this.accountClient(),
+        this.settings.deviceId,
+        mk,
+        seed,
+      );
+      return true;
+    } catch (e) {
+      console.warn("r2os: could not register this device's key", e);
+      return false;
+    } finally {
+      seed?.fill(0);
+    }
+  }
+
+  /**
+   * After pairing: keeps the device's seed, whose wrap the pairing device
+   * stored, if "remember unlock" is on.
+   */
+  async keepPairedDeviceKey(seed: Uint8Array): Promise<void> {
+    if (this.remembersUnlock) await this.deviceKeyStore.save(seed);
   }
 
   /** Connects this Obsidian vault to a remote vault, then unlocks it. */
@@ -449,12 +566,18 @@ export default class R2SyncPlugin extends Plugin {
     await this.unlockWith(mk);
   }
 
-  /** Stops syncing and forgets the keys, here and in secret storage. */
+  /**
+   * Stops syncing and forgets the keys, here and in secret storage. The
+   * device's wrap stays on the server but cannot be opened without the seed;
+   * the next passphrase unlock replaces it.
+   */
   async lock(): Promise<void> {
     this.stopSession();
     this.mk?.fill(0);
     this.mk = null;
-    await this.unlockStore.clear();
+    const store = this.deviceKeyStore;
+    await store.clear();
+    await store.clearLegacyMasterKey();
     this.refreshStatus();
   }
 
@@ -468,20 +591,50 @@ export default class R2SyncPlugin extends Plugin {
       vaultId: "",
       vaultName: "",
       wrappedVK: "",
+      rotationPending: false,
     });
     this.conflicts = [];
     await this.saveSettings();
     this.refreshStatus();
   }
 
-  /** Applies "remember unlock" now: save or clear the stored secret. */
+  /** Applies "remember unlock" now: register the device key or forget it. */
   async rememberUnlockChanged(): Promise<void> {
-    const store = this.unlockStore;
-    if (this.settings.rememberUnlock && store.available && this.mk) {
-      await store.save(this.mk);
+    if (this.remembersUnlock && this.mk) {
+      await this.rememberDeviceKey(this.mk);
     } else {
-      await store.clear();
+      await this.deviceKeyStore.clear();
     }
+  }
+
+  // ------------------------------------------------------ devices
+
+  /**
+   * Revokes another device: deletes its token and wrap at once. The master
+   * key still needs rotating; until that succeeds, Settings > Devices warns.
+   */
+  async revokeDevice(deviceId: string): Promise<void> {
+    await this.accountClient().deleteDevice(deviceId);
+    this.settings.rotationPending = true;
+    await this.saveSettings();
+  }
+
+  /**
+   * Sends a prepared rotation and switches this device to the new master
+   * key. Sessions keep running: vault keys do not change.
+   */
+  async commitRotation(prepared: PreparedRotation): Promise<RotationResult> {
+    const result = await prepared.commit();
+    if (this.mk) {
+      this.mk.fill(0);
+      this.mk = result.mk.slice();
+    }
+    const mine = result.vaults.find((v) => v.vaultId === this.settings.vaultId);
+    if (mine) this.settings.wrappedVK = mine.wrappedVK;
+    this.settings.rotationPending = false;
+    await this.saveSettings();
+    result.mk.fill(0);
+    return result;
   }
 
   /** After a setting the engine reads at startup changes: reopen it. */
@@ -493,7 +646,9 @@ export default class R2SyncPlugin extends Plugin {
       if (!mk || !this.current) return;
       void this.current.session
         .flush()
-        .then(() => this.unlockWith(mk))
+        // The key was checked when it was unlocked; "device-wrap" checks it
+        // against the commitment again and skips re-registering the key.
+        .then(() => this.unlockWith(mk, "device-wrap"))
         .catch((e) => console.error("r2os: restart failed", e));
     }, 1000);
   }
@@ -513,25 +668,45 @@ export default class R2SyncPlugin extends Plugin {
   /**
    * The vault's subkeys. Uses the wrapped vault key saved at setup, so
    * unlocking works offline; fetches the registry if that is missing or no
-   * longer opens (for example after a master key rotation).
+   * longer opens (for example after a master key rotation). Checks the vault
+   * key against its commitment (see `checkVaultKey`).
    */
-  private async vaultSubkeys(mk: Uint8Array): Promise<VaultSubkeys> {
+  private async vaultSubkeys(
+    mk: Uint8Array,
+    source: UnlockSource,
+  ): Promise<VaultSubkeys> {
     const { vaultId } = this.settings;
+    let vk: Uint8Array | null = null;
+    let found: RemoteVault | undefined;
     const local = this.settings.wrappedVK;
     if (local) {
       try {
-        return subkeys(openVaultKey(mk, { vaultId, wrappedVK: local }));
+        vk = openVaultKey(mk, { vaultId, wrappedVK: local });
       } catch (e) {
         if (!(e instanceof DecryptionError)) throw e;
       }
     }
-    const vaults = await listRemoteVaults(this.accountClient(), mk);
-    const found = vaults.find((v) => v.vaultId === vaultId);
-    if (!found) throw new DecryptionError();
-    this.settings.wrappedVK = found.record.wrappedVK;
-    this.settings.vaultName = found.name;
-    await this.saveSettings();
-    return subkeys(openVaultKey(mk, found.record));
+    if (!vk) {
+      const vaults = await listRemoteVaults(this.accountClient(), mk);
+      found = vaults.find((v) => v.vaultId === vaultId);
+      if (!found) throw new DecryptionError();
+      vk = openVaultKey(mk, found.record);
+    }
+    try {
+      const stored = this.settings.vaultKeyCommitments[vaultId];
+      const commitment = checkVaultKey(vk, stored, source);
+      if (found || commitment !== stored) {
+        if (found) {
+          this.settings.wrappedVK = found.record.wrappedVK;
+          this.settings.vaultName = found.name;
+        }
+        this.settings.vaultKeyCommitments[vaultId] = commitment;
+        await this.saveSettings();
+      }
+      return deriveVaultSubkeys(vk);
+    } finally {
+      vk.fill(0);
+    }
   }
 
   private async startSession(keys: VaultSubkeys): Promise<void> {
@@ -602,14 +777,6 @@ export default class R2SyncPlugin extends Plugin {
       wipeSubkeys(current.keys);
     });
     this.refreshStatus();
-  }
-}
-
-function subkeys(vk: Uint8Array): VaultSubkeys {
-  try {
-    return deriveVaultSubkeys(vk);
-  } finally {
-    vk.fill(0);
   }
 }
 

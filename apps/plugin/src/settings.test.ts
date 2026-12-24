@@ -9,7 +9,15 @@ import {
 
 test("defaults: config sync and padding off, 2 s / 30 s debounce", () => {
   const s = loadSettings(null);
-  expect(s).toEqual({ ...DEFAULT_SETTINGS, excludePatterns: [] });
+  expect(s).toEqual({
+    ...DEFAULT_SETTINGS,
+    excludePatterns: [],
+    vaultKeyCommitments: {},
+  });
+  expect(s.rotationPending).toBe(false);
+  // The default object is not shared with loaded settings.
+  s.vaultKeyCommitments.v = "x";
+  expect(DEFAULT_SETTINGS.vaultKeyCommitments).toEqual({});
   expect(s.syncConfig).toBe(false);
   expect(s.padding).toBe(false);
   expect(s.debounceQuietMs).toBe(2000);
@@ -32,6 +40,17 @@ test("keeps valid stored values and drops wrong types", () => {
   expect(s.syncConfig).toBe(false);
   expect(s.padding).toBe(true);
   expect("unknown" in s).toBe(false);
+});
+
+test("keeps string vault key commitments only", () => {
+  expect(
+    loadSettings({ vaultKeyCommitments: { a: "AA", b: 1 } })
+      .vaultKeyCommitments,
+  ).toEqual({ a: "AA" });
+  expect(
+    loadSettings({ vaultKeyCommitments: ["AA"] }).vaultKeyCommitments,
+  ).toEqual({});
+  expect(loadSettings({ rotationPending: true }).rotationPending).toBe(true);
 });
 
 test("clamps the debounce", () => {

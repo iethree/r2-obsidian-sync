@@ -16,6 +16,8 @@ describe("routes", () => {
     expect(routes.enroll()).toBe("/v1/enroll");
     expect(routes.pairingCodes()).toBe("/v1/pairing-codes");
     expect(routes.keyring()).toBe("/v1/keyring");
+    expect(routes.rotateKeyring()).toBe("/v1/keyring/rotate");
+    expect(routes.devices()).toBe("/v1/devices");
     expect(routes.device(deviceId)).toBe(`/v1/devices/${deviceId}`);
     expect(routes.vaults()).toBe("/v1/vaults");
     const v = `/v1/vaults/${vaultId}`;
