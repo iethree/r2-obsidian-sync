@@ -1,6 +1,10 @@
 // Vault routes of the v1 API (§5.1): chunks and checkpoints in R2, the commit
 // log and WebSocket in VaultDO, and GC. Every route needs a device token and a
 // vault that is in AccountDO's registry. Only `POST gc` deletes anything.
+//
+// VaultDO's chunk registry (see vault.ts) tracks which chunks are stored, so
+// commits are checked against it without R2 calls. R2 is asked only about
+// chunk IDs the registry has never seen: chunks stored before it existed.
 
 import {
   ADMIN_SECRET_HEADER,
@@ -20,6 +24,7 @@ import {
   checkpointsPrefix,
   chunkKey,
   type CommitConflictResponse,
+  type CommitMissingChunksResponse,
   type GcResponse,
   type LatestCheckpointResponse,
   type ListCheckpointsResponse,
@@ -44,6 +49,17 @@ import type { RecordCheckpointResult } from "./vault.ts";
 
 /** Most R2 calls one request has in flight at once. */
 const R2_CONCURRENCY = 32;
+
+/**
+ * Most R2 heads one request makes for chunk IDs the registry has never seen.
+ * With the few Durable Object calls a route makes, this stays under the
+ * Workers limit of 1000 subrequests per request. IDs past it count as
+ * missing, so the client uploads them; the write-once PUT keeps what exists.
+ */
+export const MAX_R2_HEADS = 990;
+
+/** How many times a chunk PUT writes before giving up on a tombstone. */
+const MAX_CHUNK_WRITES = 3;
 
 /** Context of a vault route: the device is authenticated, the vault known. */
 interface VaultContext extends DeviceContext {
@@ -144,6 +160,23 @@ function checkpointError(
   }
 }
 
+/**
+ * Heads up to {@link MAX_R2_HEADS} of `ids` in R2 and records the ones that
+ * exist in the registry. Returns the IDs now `stored`.
+ */
+async function adoptFromR2(
+  ctx: VaultContext,
+  ids: string[],
+): Promise<Set<string>> {
+  const checked = ids.slice(0, MAX_R2_HEADS);
+  const found = await mapLimit(checked, R2_CONCURRENCY, (id) =>
+    ctx.services.bucket.head(chunkKey(ctx.vaultId, id)),
+  );
+  const present = checked.filter((_, i) => found[i] !== null);
+  if (present.length === 0) return new Set();
+  return new Set(await ctx.vault.adoptChunks(present));
+}
+
 /** Deletes every R2 checkpoint of the vault below seq `before`. */
 async function deleteCheckpointsBefore(
   bucket: BlobStore,
@@ -169,24 +202,45 @@ export const vaultRoutes: Route[] = [
   vaultRoute("POST", "/chunks/missing", async (ctx) => {
     const { ids } = await readJson(ctx.request, MissingChunksRequest);
     const unique = [...new Set(ids)];
-    const found = await mapLimit(unique, R2_CONCURRENCY, (id) =>
-      ctx.services.bucket.head(chunkKey(ctx.vaultId, id)),
-    );
-    const missing = unique.filter((_, i) => found[i] === null);
+    if (unique.length === 0) return json({ missing: [] });
+    // Chunks GC is deleting or has deleted count as missing.
+    const { stored, unknown } = await ctx.vault.classifyChunks(unique);
+    const have = new Set(stored);
+    if (unknown.length > 0) {
+      for (const id of await adoptFromR2(ctx, unknown)) have.add(id);
+    }
+    const missing = unique.filter((id) => !have.has(id));
     return json({ missing } satisfies MissingChunksResponse);
   }),
 
   vaultRoute("PUT", "/chunks/:id", async (ctx) => {
     const id = parseParam(ChunkId, ctx.params.id, "chunk ID");
     const body = await readBytes(ctx.request, MAX_CHUNK_OBJECT_BYTES);
-    // Write-once: R2 stores the chunk only if the key is free. A repeat PUT
-    // gets `created: false` and the stored chunk is left as it is.
-    const stored = await ctx.services.bucket.put(
-      chunkKey(ctx.vaultId, id),
-      body,
-      { onlyIf: ifAbsent(), httpMetadata: { contentType: OCTET_STREAM } },
-    );
-    const created = stored !== null;
+    const key = chunkKey(ctx.vaultId, id);
+    let created = false;
+    let generation: number | undefined;
+    for (let write = 1; ; write++) {
+      // Write-once: R2 stores the chunk only if the key is free. A repeat PUT
+      // gets `created: false` and the stored chunk is left as it is.
+      const stored = await ctx.services.bucket.put(key, body, {
+        onlyIf: ifAbsent(),
+        httpMetadata: { contentType: OCTET_STREAM },
+      });
+      created ||= stored !== null;
+      const recorded = await ctx.vault.recordChunk(id, generation);
+      if (recorded.status === "ok") break;
+      // `retry`: GC deleted the chunk, perhaps after the write above found it
+      // still there. Write again, now that the delete is over.
+      if (recorded.status === "busy" || write >= MAX_CHUNK_WRITES) {
+        throw new HttpError(
+          503,
+          "chunk_busy",
+          "GC is deleting this chunk; upload it again shortly",
+          { "Retry-After": "1" },
+        );
+      }
+      generation = recorded.generation;
+    }
     return json({ created } satisfies PutChunkResponse, created ? 201 : 200);
   }),
 
@@ -205,11 +259,39 @@ export const vaultRoutes: Route[] = [
       PushCommitRequest,
       MAX_COMMIT_REQUEST_BYTES,
     );
-    const result = await ctx.vault.pushCommit(ctx.deviceId, body);
-    if (!result.ok) {
+    let result = await ctx.vault.pushCommit(ctx.deviceId, body);
+    let missing: string[] = [];
+    if (!result.ok && "missing" in result) {
+      // Chunks the registry has never seen may predate it: ask R2 once.
+      const adopted = await adoptFromR2(ctx, result.unknown);
+      missing = [
+        ...result.missing,
+        ...result.unknown.filter((id) => !adopted.has(id)),
+      ];
+      if (missing.length === 0) {
+        result = await ctx.vault.pushCommit(ctx.deviceId, body);
+        // Only a GC that started in between leaves chunks missing now.
+        if (!result.ok && "missing" in result) {
+          missing = [...result.missing, ...result.unknown];
+        }
+      }
+    }
+    if (result.ok) {
+      return json({ seq: result.seq } satisfies PushCommitResponse, 201);
+    }
+    if ("head" in result) {
       return json({ head: result.head } satisfies CommitConflictResponse, 409);
     }
-    return json({ seq: result.seq } satisfies PushCommitResponse, 201);
+    return json(
+      {
+        error: {
+          code: "missing_chunks",
+          message: `${missing.length} listed chunk(s) are not stored; upload them and retry`,
+        },
+        ids: missing,
+      } satisfies CommitMissingChunksResponse,
+      409,
+    );
   }),
 
   vaultRoute("GET", "/commits", async (ctx) => {
@@ -298,7 +380,10 @@ export const vaultRoutes: Route[] = [
     "POST",
     "/gc",
     async (ctx) => {
-      const { chunks, pruneBefore } = await readJson(ctx.request, GcRequest);
+      const { chunks, pruneBefore, head } = await readJson(
+        ctx.request,
+        GcRequest,
+      );
       const { bucket } = ctx.services;
 
       let pruned = { commits: 0, checkpoints: 0 };
@@ -317,13 +402,38 @@ export const vaultRoutes: Route[] = [
         await deleteCheckpointsBefore(bucket, ctx.vaultId, pruneBefore);
       }
 
-      const keys = [...new Set(chunks)].map((id) => chunkKey(ctx.vaultId, id));
-      const found = await mapLimit(keys, R2_CONCURRENCY, (k) => bucket.head(k));
-      const existing = keys.filter((_, i) => found[i] !== null);
-      if (existing.length > 0) await bucket.delete(existing);
+      // Mark the chunks first: from here on, commits that list them get 409
+      // `missing_chunks` and PUTs of them wait until the delete is over.
+      let deleted = 0;
+      let kept = 0;
+      if (chunks.length > 0) {
+        const plan = await ctx.vault.beginChunkDelete(chunks, head);
+        kept = plan.kept.length;
+        try {
+          // Registry-`stored` chunks exist for sure; ask R2 about the rest.
+          const known = new Set(plan.stored);
+          const others = plan.delete.filter((id) => !known.has(id));
+          const found = await mapLimit(others, R2_CONCURRENCY, (id) =>
+            bucket.head(chunkKey(ctx.vaultId, id)),
+          );
+          const existing = [
+            ...plan.stored,
+            ...others.filter((_, i) => found[i] !== null),
+          ];
+          if (existing.length > 0) {
+            await bucket.delete(
+              existing.map((id) => chunkKey(ctx.vaultId, id)),
+            );
+          }
+          deleted = existing.length;
+        } finally {
+          await ctx.vault.finishChunkDelete(plan.delete);
+        }
+      }
 
       return json({
-        deleted: existing.length,
+        deleted,
+        kept,
         prunedCommits: pruned.commits,
         prunedCheckpoints: pruned.checkpoints,
       } satisfies GcResponse);

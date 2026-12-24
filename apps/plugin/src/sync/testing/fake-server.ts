@@ -1,7 +1,9 @@
 // An in-memory stand-in for the Worker's vault routes, following plan §5.1:
 // write-once chunks, compare-and-append commits (409 with the head on a stale
-// `baseSeq`), paged commit listing, write-once checkpoints and GC (pruning,
-// with 410 `commits_pruned` for pruned ranges). Requests are
+// `baseSeq`, 409 `missing_chunks` if a listed chunk is not stored), paged
+// commit listing, write-once checkpoints and GC (pruning, with 410
+// `commits_pruned` for pruned ranges; chunks a commit after the request's
+// `head` lists are kept). Requests are
 // validated with the protocol schemas. `client()` gives an ApiClient for one
 // device; `transport()` serves the same logic over HTTP for HttpApiClient.
 
@@ -26,6 +28,8 @@ import type { HttpRequest, HttpResponse, HttpTransport } from "../http-api.ts";
 
 interface VaultState {
   chunks: Map<string, Uint8Array>;
+  /** The highest seq of a commit that lists each chunk. */
+  refSeq: Map<string, number>;
   commits: StoredCommit[];
   checkpoints: Map<number, { bytes: Uint8Array; createdAt: number }>;
   /** Commits and checkpoints below this seq were pruned. */
@@ -39,6 +43,8 @@ export interface FakeServerStats {
   getChunk: number;
   pushCommit: number;
   conflicts: number;
+  /** Pushes refused with 409 `missing_chunks`. */
+  missingChunkPushes: number;
   listCommits: number;
 }
 
@@ -51,6 +57,7 @@ export class FakeServer {
     getChunk: 0,
     pushCommit: 0,
     conflicts: 0,
+    missingChunkPushes: 0,
     listCommits: 0,
   };
   /** Runs before each push is checked, so a test can make another device win the race. */
@@ -151,13 +158,27 @@ export class FakeServer {
       this.stats.conflicts++;
       return { ok: false, head: vault.commits.length };
     }
+    if (req.chunks) {
+      const missing = [...new Set(req.chunks)].filter(
+        (id) => !vault.chunks.has(id),
+      );
+      if (missing.length > 0) {
+        this.stats.missingChunkPushes++;
+        return { ok: false, missing };
+      }
+    }
     const seq = vault.commits.length + 1;
-    vault.commits.push({
+    const stored: StoredCommit = {
       seq,
       deviceId,
       createdAt: this.clock.now(),
       payload: req.payload,
-    });
+    };
+    if (req.chunks) {
+      stored.chunks = [...req.chunks];
+      for (const id of req.chunks) vault.refSeq.set(id, seq);
+    }
+    vault.commits.push(stored);
     return { ok: true, seq };
   }
 
@@ -254,10 +275,15 @@ export class FakeServer {
       vault.prunedBefore = Math.max(vault.prunedBefore, req.pruneBefore);
     }
     let deleted = 0;
+    let kept = 0;
     for (const id of new Set(req.chunks)) {
-      if (vault.chunks.delete(id)) deleted++;
+      if (req.head !== undefined && (vault.refSeq.get(id) ?? 0) > req.head) {
+        kept++;
+      } else if (vault.chunks.delete(id)) {
+        deleted++;
+      }
     }
-    return { deleted, prunedCommits, prunedCheckpoints };
+    return { deleted, kept, prunedCommits, prunedCheckpoints };
   }
 
   // --- HTTP -------------------------------------------------------------
@@ -312,9 +338,12 @@ export class FakeServer {
     }
     if (route === "POST commits") {
       const res = await this.pushCommit(vaultId, deviceId, body());
-      return res.ok
-        ? json(201, { seq: res.seq })
-        : json(409, { head: res.head });
+      if (res.ok) return json(201, { seq: res.seq });
+      if ("head" in res) return json(409, { head: res.head });
+      return json(409, {
+        error: { code: "missing_chunks", message: "chunks are missing" },
+        ids: res.missing,
+      });
     }
     if (route === "GET commits") {
       const q = validate(
@@ -350,6 +379,7 @@ export class FakeServer {
     if (!v) {
       v = {
         chunks: new Map(),
+        refSeq: new Map(),
         commits: [],
         checkpoints: new Map(),
         prunedBefore: 0,

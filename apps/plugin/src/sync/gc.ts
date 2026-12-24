@@ -15,11 +15,14 @@
 // cutoff checkpoint if it is missing, then calls `POST /gc` (prune first,
 // then chunks, at most MAX_IDS_PER_REQUEST at a time).
 //
-// Limits: a chunk uploaded by a push that never committed is not in the log,
-// so GC cannot find it. A device that pushes while GC runs could commit a
-// reference to a chunk GC is deleting (it skips uploading a chunk the server
-// still has); the re-read narrows that window but cannot close it, so run GC
-// while other devices are idle.
+// Each `POST /gc` carries the head the re-read reached. The server keeps any
+// listed chunk that a later commit lists, and refuses (409 `missing_chunks`)
+// commits that list a chunk once GC has started on it, so a device pushing
+// while GC runs re-uploads the chunk instead of committing a reference to a
+// deleted one. Other devices need not be idle.
+//
+// Limit: a chunk uploaded by a push that never committed is not in the log,
+// so GC cannot find it.
 
 import type { VaultSubkeys } from "@r2os/crypto";
 import {
@@ -168,6 +171,7 @@ export async function runGc(
   const { api, keys, vaultId } = o;
   const total: GcResult = {
     deleted: 0,
+    kept: 0,
     prunedCommits: 0,
     prunedCheckpoints: 0,
   };
@@ -175,9 +179,20 @@ export async function runGc(
     return total;
   }
 
-  // Commits that landed since the plan may use chunks it would delete.
+  // Commits that landed since the plan may use chunks it would delete. The
+  // server protects chunks of commits after `head` as well, so this matters
+  // only against servers from before it did.
   const newer = new Set<string>();
-  for await (const e of readCommits(o, plan.head)) addPutChunks(newer, e);
+  const log = readCommits(o, plan.head);
+  let head = plan.head;
+  for (;;) {
+    const next = await log.next();
+    if (next.done) {
+      head = next.value;
+      break;
+    }
+    addPutChunks(newer, next.value);
+  }
   const chunks = plan.chunksToDelete.filter((id) => !newer.has(id));
 
   if (plan.checkpoint) {
@@ -202,13 +217,13 @@ export async function runGc(
       total,
       await api.gc(
         vaultId,
-        { chunks: batches.shift() ?? [], pruneBefore: plan.pruneBefore },
+        { chunks: batches.shift() ?? [], pruneBefore: plan.pruneBefore, head },
         adminSecret,
       ),
     );
   }
   for (const batch of batches) {
-    add(total, await api.gc(vaultId, { chunks: batch }, adminSecret));
+    add(total, await api.gc(vaultId, { chunks: batch, head }, adminSecret));
   }
   return total;
 }
@@ -249,6 +264,7 @@ function addPutChunks(into: Set<string>, entry: LogEntry): void {
 
 function add(total: GcResult, r: GcResponse): void {
   total.deleted += r.deleted;
+  total.kept += r.kept;
   total.prunedCommits += r.prunedCommits;
   total.prunedCheckpoints += r.prunedCheckpoints;
 }

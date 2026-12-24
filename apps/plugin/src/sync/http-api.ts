@@ -5,6 +5,7 @@
 import {
   ADMIN_SECRET_HEADER,
   CommitConflictResponse,
+  CommitMissingChunksResponse,
   ErrorResponse,
   type GcRequest,
   GcResponse,
@@ -107,6 +108,8 @@ export class HttpApiClient implements GcApiClient {
   ): Promise<PushCommitResult> {
     const res = await this.send("POST", routes.commits(vaultId), request);
     if (res.status === 409) {
+      const missing = safeParse(res, CommitMissingChunksResponse);
+      if (missing) return { ok: false, missing: missing.ids };
       return { ok: false, head: parse(res, CommitConflictResponse).head };
     }
     return { ok: true, seq: this.json(res, PushCommitResponse).seq };
@@ -206,6 +209,20 @@ export class HttpApiClient implements GcApiClient {
   private bytes(res: HttpResponse): Uint8Array {
     this.ok(res);
     return res.body;
+  }
+}
+
+function safeParse<T>(
+  res: HttpResponse,
+  schema: {
+    safeParse(v: unknown): { success: true; data: T } | { success: false };
+  },
+): T | null {
+  try {
+    const result = schema.safeParse(JSON.parse(decoder.decode(res.body)));
+    return result.success ? result.data : null;
+  } catch {
+    return null;
   }
 }
 

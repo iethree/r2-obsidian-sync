@@ -18,7 +18,10 @@ import { isWebSocketUpgrade, webSocketProtocols } from "./router.ts";
 import { durableObjectSql, systemClock } from "./sql.ts";
 import {
   VaultService,
+  type ChunkClasses,
+  type ChunkDeletePlan,
   type PruneResult,
+  type RecordChunkResult,
   type PushCommitResult,
   type RecordCheckpointResult,
   type VaultApi,
@@ -109,5 +112,20 @@ export class VaultDO extends DurableObject<Env> implements VaultApi {
   }
   prune(before: number): Promise<PruneResult | null> {
     return this.#vault.prune(before);
+  }
+  classifyChunks(ids: string[]): Promise<ChunkClasses> {
+    return this.#vault.classifyChunks(ids);
+  }
+  adoptChunks(ids: string[]): Promise<string[]> {
+    return this.#vault.adoptChunks(ids);
+  }
+  recordChunk(id: string, generation?: number): Promise<RecordChunkResult> {
+    return this.#vault.recordChunk(id, generation);
+  }
+  beginChunkDelete(ids: string[], head?: number): Promise<ChunkDeletePlan> {
+    return this.#vault.beginChunkDelete(ids, head);
+  }
+  finishChunkDelete(ids: string[]): Promise<void> {
+    return this.#vault.finishChunkDelete(ids);
   }
 }

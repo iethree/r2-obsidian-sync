@@ -45,11 +45,13 @@ export function gcSummary(
   lines.push(
     `${plural(plan.chunksToDelete.length, "stored piece")} of old file versions will be deleted; ${plural(plan.chunksKept, "piece")} that retained versions use will stay.`,
     "Devices that have not synced since then catch up from the checkpoint. Edits they have not uploaded are kept, but may turn into conflict copies.",
-    "Run this while your other devices are idle. Deleting cannot be undone.",
+    "Other devices can keep syncing: if one needs a piece that is being deleted, it uploads it again. Deleting cannot be undone.",
   );
   return { nothingToDo: false, lines };
 }
 
 export function gcResultSummary(r: GcResult): string {
-  return `Cleanup done: removed ${plural(r.prunedCommits, "commit")}, ${plural(r.prunedCheckpoints, "checkpoint")} and ${plural(r.deleted, "stored piece")}.`;
+  const done = `Cleanup done: removed ${plural(r.prunedCommits, "commit")}, ${plural(r.prunedCheckpoints, "checkpoint")} and ${plural(r.deleted, "stored piece")}.`;
+  if (r.kept === 0) return done;
+  return `${done} Kept ${plural(r.kept, "piece")} that versions synced during cleanup use.`;
 }

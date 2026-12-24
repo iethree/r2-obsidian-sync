@@ -132,8 +132,19 @@ Then run **Clean up now**, or the **Clean up old versions** command.
   cutoff. Older history is folded into a checkpoint at the cutoff. The server can
   only prune the start of the log, so finer thinning (such as one version a day)
   isn't available.
-- Run cleanup while your other devices are idle. A device that pushes while
-  cleanup runs could lose a chunk it reused.
-- Cleanup and the missing-chunk check send chunk IDs in batches of at most 1000,
-  because each ID costs the Worker one R2 call. That fits the Workers Free
-  plan's limit of 1000 subrequests per request.
+- Other devices can keep syncing during cleanup. Each push lists the chunks
+  its commit uses (the Worker already sees chunk IDs as R2 keys, so this
+  reveals nothing new). The vault's Durable Object keeps a registry of stored
+  chunks. It refuses a commit that lists a chunk cleanup is deleting or has
+  deleted, and the device then uploads that chunk again. Cleanup also keeps
+  chunks that a commit made after it read the log uses.
+- The registry is filled as chunks are uploaded. Chunks stored before it
+  existed are checked in R2 once, the first time a device asks about them, and
+  then recorded. It does not notice objects deleted from R2 another way (in the
+  dashboard, or by a lifecycle rule). Don't delete chunk objects by hand: use
+  cleanup.
+- Cleanup and the missing-chunk check send chunk IDs in batches of at most 1000.
+  The Worker makes at most one R2 call per ID, and only for chunks the registry
+  doesn't know yet. At most 990 per request, so with its few Durable Object
+  calls it stays within the Workers limit of 1000 subrequests per request.
+  Commits are checked against the registry with no R2 calls.

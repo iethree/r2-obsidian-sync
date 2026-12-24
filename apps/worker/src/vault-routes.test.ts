@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import {
   ADMIN_SECRET_HEADER,
   CommitConflictResponse,
+  CommitMissingChunksResponse,
   ErrorResponse,
   GcResponse,
   LatestCheckpointResponse,
@@ -20,6 +21,7 @@ import {
   wsProtocols,
 } from "@r2os/protocol";
 import { handleRequest } from "./app.ts";
+import { MAX_R2_HEADS } from "./vault-routes.ts";
 import { vaultRecord } from "./fixtures.test-helpers.ts";
 import { MemoryBucket } from "./memory-bucket.test-helpers.ts";
 import { testServices, type TestServices } from "./services.test-helpers.ts";
@@ -84,6 +86,52 @@ async function expectError(response: Response, status: number, code: string) {
 
 function push(baseSeq: number, payload = "AAAA") {
   return call("POST", routes.commits(VAULT), { json: { baseSeq, payload } });
+}
+
+/** Pushes a commit that lists `chunks`, on the current head. */
+async function pushListing(chunks: string[], payload = "AAAA") {
+  const baseSeq = (await services.vault(VAULT).state()).head;
+  return call("POST", routes.commits(VAULT), {
+    json: { baseSeq, payload, chunks },
+  });
+}
+
+function putChunk(id: string, bytes = "ciphertext") {
+  return call("PUT", routes.chunk(VAULT, id), { bytes });
+}
+
+async function missingChunks(ids: string[]) {
+  const response = await call("POST", routes.missingChunks(VAULT), {
+    json: { ids },
+  });
+  expect(response.status).toBe(200);
+  return MissingChunksResponse.parse(await response.json()).missing;
+}
+
+/** Stores a chunk in R2 behind the routes' back, as before the registry. */
+async function storeRaw(id: string) {
+  await services.bucket.put(chunkKey(VAULT, id), new Uint8Array([1]).buffer, {
+    onlyIf: new Headers({ "If-None-Match": "*" }),
+    httpMetadata: { contentType: "application/octet-stream" },
+  });
+}
+
+/** The `n`th 52-character chunk ID: base32 digits of `n` after a `z`, padded. */
+function chunkIdOf(n: number): string {
+  const digits = "abcdefghijklmnopqrstuvwxyz234567";
+  let s = "";
+  do {
+    s = digits[n % 32] + s;
+    n = Math.floor(n / 32);
+  } while (n > 0);
+  return `z${s}`.padStart(52, "a");
+}
+
+async function expectMissingChunks(response: Response, ids: string[]) {
+  expect(response.status).toBe(409);
+  const body = CommitMissingChunksResponse.parse(await response.json());
+  expect(body.error.code).toBe("missing_chunks");
+  expect(body.ids).toEqual(ids);
 }
 
 async function pushN(n: number) {
@@ -258,6 +306,61 @@ describe("commits", () => {
     expect(response.status).toBe(201);
   });
 
+  test("listed chunks are checked in the registry, with no R2 calls", async () => {
+    await putChunk(CHUNK_A);
+    await putChunk(CHUNK_B);
+    const heads = services.bucket.headKeys.length;
+    const response = await pushListing([CHUNK_A, CHUNK_B]);
+    expect(response.status).toBe(201);
+    expect(services.bucket.headKeys.length).toBe(heads);
+    const page = ListCommitsResponse.parse(
+      await (await call("GET", routes.commits(VAULT))).json(),
+    );
+    expect(page.commits[0]!.chunks).toEqual([CHUNK_A, CHUNK_B]);
+  });
+
+  test("a listed chunk that is not stored gets 409 missing_chunks and stores nothing", async () => {
+    await putChunk(CHUNK_A);
+    await expectMissingChunks(await pushListing([CHUNK_A, CHUNK_C]), [CHUNK_C]);
+    expect((await services.vault(VAULT).state()).head).toBe(0);
+    expect(services.vaults.get(VAULT)!.heads).toEqual([]);
+    await putChunk(CHUNK_C);
+    expect((await pushListing([CHUNK_A, CHUNK_C])).status).toBe(201);
+  });
+
+  test("a stale baseSeq gets the head 409 even if chunks are missing", async () => {
+    await pushN(1);
+    const response = await call("POST", routes.commits(VAULT), {
+      json: { baseSeq: 0, payload: "AAAA", chunks: [CHUNK_A] },
+    });
+    expect(response.status).toBe(409);
+    expect(CommitConflictResponse.parse(await response.json())).toEqual({
+      head: 1,
+    });
+  });
+
+  test("chunks stored before the registry are checked in R2 once", async () => {
+    await storeRaw(CHUNK_A);
+    services.bucket.headKeys.length = 0;
+    await expectMissingChunks(await pushListing([CHUNK_A, CHUNK_C]), [CHUNK_C]);
+    expect(services.bucket.headKeys).toEqual([
+      chunkKey(VAULT, CHUNK_A),
+      chunkKey(VAULT, CHUNK_C),
+    ]);
+    services.bucket.headKeys.length = 0;
+    expect((await pushListing([CHUNK_A])).status).toBe(201);
+    expect(services.bucket.headKeys).toEqual([]);
+  });
+
+  test("a commit with an invalid chunk list is rejected", async () => {
+    for (const chunks of [["nope"], [CHUNK_A.toUpperCase()], CHUNK_A]) {
+      const response = await call("POST", routes.commits(VAULT), {
+        json: { baseSeq: 0, payload: "AAAA", chunks },
+      });
+      await expectError(response, 400, "invalid_request");
+    }
+  });
+
   test("each vault has its own log", async () => {
     await services.account.createVault(vaultRecord(OTHER_VAULT), deviceId);
     await pushN(2);
@@ -278,6 +381,71 @@ describe("chunks", () => {
     expect(MissingChunksResponse.parse(await response.json())).toEqual({
       missing: [CHUNK_A, CHUNK_C],
     });
+  });
+
+  test("missing adopts chunks stored before the registry, heading each once", async () => {
+    await storeRaw(CHUNK_A);
+    await putChunk(CHUNK_B);
+    services.bucket.headKeys.length = 0;
+    expect(await missingChunks([CHUNK_A, CHUNK_B, CHUNK_C])).toEqual([CHUNK_C]);
+    expect(services.bucket.headKeys).toEqual([
+      chunkKey(VAULT, CHUNK_A),
+      chunkKey(VAULT, CHUNK_C),
+    ]);
+    services.bucket.headKeys.length = 0;
+    expect(await missingChunks([CHUNK_A, CHUNK_B])).toEqual([]);
+    expect(services.bucket.headKeys).toEqual([]);
+  });
+
+  test("missing heads at most MAX_R2_HEADS unknown IDs per request", async () => {
+    const ids = Array.from({ length: 1000 }, (_, i) => chunkIdOf(i));
+    for (const id of ids) await storeRaw(id);
+    services.bucket.headKeys.length = 0;
+    // The rest count as missing; a PUT of them finds the object and records it.
+    expect(await missingChunks(ids)).toEqual(ids.slice(MAX_R2_HEADS));
+    expect(services.bucket.headKeys).toHaveLength(MAX_R2_HEADS);
+    expect((await putChunk(ids[999]!)).status).toBe(200);
+    // The next request heads only what is still unknown.
+    services.bucket.headKeys.length = 0;
+    expect(await missingChunks(ids)).toEqual([]);
+    expect(services.bucket.headKeys).toHaveLength(999 - MAX_R2_HEADS);
+  });
+
+  test("missing counts chunks GC is deleting or deleted", async () => {
+    await putChunk(CHUNK_A);
+    await putChunk(CHUNK_B);
+    await services.vault(VAULT).beginChunkDelete([CHUNK_A]);
+    expect(await missingChunks([CHUNK_A, CHUNK_B])).toEqual([CHUNK_A]);
+    await services.vault(VAULT).finishChunkDelete([CHUNK_A]);
+    // Its object is still in R2 here, yet it counts as missing.
+    expect(await missingChunks([CHUNK_A, CHUNK_B])).toEqual([CHUNK_A]);
+  });
+
+  test("a PUT while GC deletes the chunk gets 503 chunk_busy", async () => {
+    await putChunk(CHUNK_A);
+    await services.vault(VAULT).beginChunkDelete([CHUNK_A]);
+    const response = await putChunk(CHUNK_A);
+    await expectError(response, 503, "chunk_busy");
+    expect(response.headers.get("Retry-After")).toBe("1");
+  });
+
+  test("a PUT that raced a GC's delete writes the chunk again", async () => {
+    await putChunk(CHUNK_A);
+    // The PUT's write finds the object, then GC deletes it before the PUT
+    // records the chunk.
+    let raced = false;
+    services.bucket.afterPut = async () => {
+      if (raced) return;
+      raced = true;
+      expect((await gc({ chunks: [CHUNK_A] })).status).toBe(200);
+    };
+    const response = await putChunk(CHUNK_A);
+    expect(response.status).toBe(201);
+    expect(PutChunkResponse.parse(await response.json())).toEqual({
+      created: true,
+    });
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
+    expect((await pushListing([CHUNK_A])).status).toBe(201);
   });
 
   test("PUT stores under the vault's chunk key, GET returns the bytes", async () => {
@@ -547,6 +715,7 @@ describe("GC", () => {
     expect(response.status).toBe(200);
     expect(GcResponse.parse(await response.json())).toEqual({
       deleted: 1,
+      kept: 0,
       prunedCommits: 0,
       prunedCheckpoints: 0,
     });
@@ -556,6 +725,49 @@ describe("GC", () => {
     expect(MissingChunksResponse.parse(await missing.json())).toEqual({
       missing: [CHUNK_A],
     });
+  });
+
+  test("keeps chunks that a commit after the given head lists", async () => {
+    await putChunk(CHUNK_A);
+    await putChunk(CHUNK_B);
+    expect((await pushListing([CHUNK_A])).status).toBe(201);
+    let response = await gc({ chunks: [CHUNK_A, CHUNK_B], head: 0 });
+    expect(GcResponse.parse(await response.json())).toEqual({
+      deleted: 1,
+      kept: 1,
+      prunedCommits: 0,
+      prunedCheckpoints: 0,
+    });
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
+    response = await gc({ chunks: [CHUNK_A], head: 1 });
+    expect(GcResponse.parse(await response.json()).deleted).toBe(1);
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(false);
+  });
+
+  test("heads only the listed chunks the registry does not know", async () => {
+    await putChunk(CHUNK_A);
+    await storeRaw(CHUNK_B);
+    services.bucket.headKeys.length = 0;
+    const response = await gc({ chunks: [CHUNK_A, CHUNK_B, CHUNK_C] });
+    expect(GcResponse.parse(await response.json()).deleted).toBe(2);
+    expect(services.bucket.headKeys).toEqual([
+      chunkKey(VAULT, CHUNK_B),
+      chunkKey(VAULT, CHUNK_C),
+    ]);
+  });
+
+  test("a GC between a device's missing check and its commit gets the chunk re-uploaded", async () => {
+    await putChunk(CHUNK_A);
+    expect((await pushListing([CHUNK_A])).status).toBe(201);
+    // Another device reuses A: the server has it, so it skips the upload...
+    expect(await missingChunks([CHUNK_A])).toEqual([]);
+    // ...GC, which read the log up to seq 1, deletes A meanwhile...
+    expect((await gc({ chunks: [CHUNK_A], head: 1 })).status).toBe(200);
+    // ...and the commit is refused instead of pointing at nothing.
+    await expectMissingChunks(await pushListing([CHUNK_A], "BBBB"), [CHUNK_A]);
+    expect(await putChunk(CHUNK_A)).toHaveProperty("status", 201);
+    expect((await pushListing([CHUNK_A], "BBBB")).status).toBe(201);
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
   });
 
   test("prunes commits and checkpoints before a checkpoint's seq", async () => {
@@ -576,6 +788,7 @@ describe("GC", () => {
     const response = await gc({ pruneBefore: 4 });
     expect(GcResponse.parse(await response.json())).toEqual({
       deleted: 0,
+      kept: 0,
       prunedCommits: 3,
       prunedCheckpoints: 1,
     });

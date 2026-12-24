@@ -53,6 +53,10 @@ are imported by relative path, because neither app's package exports them.
 - A fresh device starts from the latest checkpoint after GC pruned every commit
   before it, merges with a file it already had, and keeps syncing. The engine
   wrote that checkpoint itself (every 5 commits in this test).
+- GC runs between a device's missing-chunk check and its commit, deleting a
+  chunk the device reused without uploading. VaultDO refuses the commit with
+  409 `missing_chunks`; the device uploads the chunk again and the retry
+  lands, so every device (and a fresh one) can read the file.
 - A device that fell behind gets 410 `commits_pruned` after GC (`planGc` and
   `runGc` with the admin secret), reloads the engine's latest checkpoint, keeps
   its offline edit and syncs on.

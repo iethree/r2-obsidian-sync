@@ -167,6 +167,18 @@ export const Commit = z.object({
 });
 export type Commit = z.infer<typeof Commit>;
 
+/**
+ * The chunks a commit references: those of its puts, each once, in order of
+ * first use. A push lists exactly these as `chunks` in plaintext.
+ */
+export function commitChunks(commit: Pick<Commit, "changes">): string[] {
+  const ids = new Set<string>();
+  for (const c of commit.changes) {
+    if (c.op === "put") for (const id of c.chunks) ids.add(id);
+  }
+  return [...ids];
+}
+
 // --- Checkpoints ------------------------------------------------------------
 
 /** A file in a checkpoint: its current version and modification time. */

@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   CHUNK_SIZE,
+  chunkId,
   DecryptionError,
   deriveVaultSubkeys,
   generateVaultKey,
   type VaultSubkeys,
 } from "@r2os/crypto";
-import type { Checkpoint } from "@r2os/protocol";
+import { type Checkpoint, commitChunks } from "@r2os/protocol";
 import type { ApiClient } from "./api.ts";
 import {
   decodeCommit,
@@ -15,7 +16,7 @@ import {
   sha256Hex,
 } from "./codec.ts";
 import type { ConflictInput } from "./conflict.ts";
-import { RollbackError } from "./errors.ts";
+import { ProtocolError, RollbackError } from "./errors.ts";
 import { HttpApiClient } from "./http-api.ts";
 import { MemoryIndexStore } from "./index-store.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
@@ -979,6 +980,96 @@ describe("push pipeline", () => {
     expect(b.conflicts()).toEqual([]);
     expect(server.head(vaultId)).toBe(1);
     expect(b.engine.record("same.md")?.syncedSeq).toBe(1);
+  });
+});
+
+describe("chunk lists and GC", () => {
+  test("each commit lists exactly the chunks it references", async () => {
+    const a = await device("device-A0000");
+    await a.write("a.md", "same");
+    await a.write("b.md", "same");
+    await a.write("c.md", "other");
+    await a.sync();
+    await a.vault.rename("c.md", "d.md");
+    await a.vault.delete("a.md");
+    await a.sync();
+    const stored = server.commits(vaultId);
+    expect(stored).toHaveLength(2);
+    for (const c of stored) {
+      expect(c.chunks).toEqual(commitChunks(decodeCommit(keys, vaultId, c)));
+    }
+    expect(stored[0]!.chunks).toHaveLength(2);
+    expect(stored[1]!.chunks).toEqual([]);
+  });
+
+  test("a chunk GC deletes between the missing check and the commit is uploaded again", async () => {
+    const a = await device("device-A0000");
+    await a.write("old.md", "shared bytes");
+    await a.sync();
+    await a.vault.delete("old.md");
+    await a.sync();
+    const shared = chunkId(keys.id, enc("shared bytes"));
+
+    // b reuses the chunk: the server still has it, so b skips the upload.
+    // GC, which read the whole log, deletes it before b's commit arrives.
+    const b = await device("device-B0000");
+    await b.write("new.md", "shared bytes");
+    await b.settle();
+    let ran = false;
+    server.beforePush = (v, deviceId) => {
+      if (ran || deviceId !== "device-B0000") return;
+      ran = true;
+      server.gc(
+        v,
+        { chunks: [shared], head: server.head(v) },
+        server.adminSecret,
+      );
+    };
+    await b.sync();
+    server.beforePush = undefined;
+
+    expect(server.stats.missingChunkPushes).toBe(1);
+    expect(server.hasChunk(vaultId, shared)).toBe(true);
+    expect(b.events.filter((e) => e.type === "error")).toEqual([]);
+    expect(server.commits(vaultId).at(-1)!.chunks).toEqual([shared]);
+    const c = await device("device-C0000");
+    await c.sync();
+    expect(c.vault.snapshot()).toEqual({ "new.md": "shared bytes" });
+  });
+
+  test("gives up after maxPushAttempts if chunks keep going missing", async () => {
+    const a = await device("device-A0000", { maxPushAttempts: 2 });
+    await a.write("a.md", "a");
+    await a.settle();
+    server.beforePush = (v) => {
+      server.gc(v, { chunks: server.chunkIds(v) }, server.adminSecret);
+    };
+    await expect(a.engine.flush()).rejects.toThrow("still missing chunks");
+    server.beforePush = undefined;
+    expect(server.stats.missingChunkPushes).toBe(2);
+    expect(a.engine.pendingPaths).toEqual(["a.md"]);
+    await a.sync();
+    expect(server.head(vaultId)).toBe(1);
+  });
+
+  test("a pulled commit whose chunk list differs from its changes is rejected", async () => {
+    const a = await device("device-A0000");
+    await a.write("a.md", "a");
+    await a.sync();
+    const stored = server.commits(vaultId)[0]!;
+    const listed = stored.chunks;
+
+    stored.chunks = [];
+    const b = await device("device-B0000");
+    await expect(b.engine.sync()).rejects.toThrow(ProtocolError);
+    await expect(b.engine.sync()).rejects.toThrow("lists chunks other");
+    expect(b.vault.snapshot()).toEqual({});
+
+    // A commit pushed without a list (an older client) is fine.
+    delete stored.chunks;
+    await b.engine.sync();
+    expect(b.vault.snapshot()).toEqual({ "a.md": "a" });
+    expect(listed).toHaveLength(1);
   });
 });
 

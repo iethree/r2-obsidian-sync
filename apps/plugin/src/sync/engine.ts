@@ -16,6 +16,7 @@ import {
   bytesToBase64Url,
   type Change,
   type Commit,
+  commitChunks,
   FORMAT_VERSION,
   MAX_IDS_PER_REQUEST,
 } from "@r2os/protocol";
@@ -904,16 +905,22 @@ export class SyncEngine {
     return groups;
   }
 
-  /** Pushes one commit. On a 409: pull, plan the changes again, retry. */
+  /**
+   * Pushes one commit. On a 409 for a stale head: pull, plan the changes
+   * again, retry. On a 409 `missing_chunks` (GC deleted chunks this commit
+   * reuses after the missing-chunk check): upload those too, retry.
+   */
   private async pushGroup(group: ChangeBatch): Promise<void> {
     const { api, keys, vaultId, deviceId } = this.o;
+    let reupload: string[] = [];
     for (let attempt = 1; ; attempt++) {
       const plan = await this.planChanges(group);
       if (plan.length === 0) {
         await this.persist();
         return;
       }
-      await this.uploadChunks(plan);
+      await this.uploadChunks(plan, reupload);
+      reupload = [];
       const baseSeq = this.state.lastSeq;
       const commit: Commit = {
         v: FORMAT_VERSION,
@@ -924,7 +931,11 @@ export class SyncEngine {
         changes: plan.map((p) => p.change),
       };
       const payload = encodeCommit(keys, vaultId, commit);
-      const result = await api.pushCommit(vaultId, { baseSeq, payload });
+      const result = await api.pushCommit(vaultId, {
+        baseSeq,
+        payload,
+        chunks: commitChunks(commit),
+      });
       if (result.ok) {
         if (result.seq !== baseSeq + 1) {
           throw new ProtocolError(
@@ -937,6 +948,15 @@ export class SyncEngine {
         await this.persist();
         this.emit({ type: "pushed", seq: result.seq, changes: plan.length });
         return;
+      }
+      if ("missing" in result) {
+        if (attempt >= this.o.maxPushAttempts) {
+          throw new SyncError(
+            `push still missing chunks after ${attempt} attempts`,
+          );
+        }
+        reupload = result.missing;
+        continue;
       }
       this.observeHead(result.head);
       if (attempt >= this.o.maxPushAttempts) {
@@ -1014,19 +1034,25 @@ export class SyncEngine {
     return plan;
   }
 
-  /** Asks which chunks the server lacks, then encrypts and uploads those. */
-  private async uploadChunks(plan: PlannedChange[]): Promise<void> {
+  /**
+   * Asks which chunks the server lacks, then encrypts and uploads those, plus
+   * the ones in `reupload` that the plan still uses.
+   */
+  private async uploadChunks(
+    plan: PlannedChange[],
+    reupload: readonly string[] = [],
+  ): Promise<void> {
     const { api, keys, vaultId } = this.o;
     const pieces = new Map<string, Uint8Array>();
     for (const p of plan) {
       if (p.change.op !== "put") continue;
       p.change.chunks.forEach((id, i) => pieces.set(id, p.pieces[i]!));
     }
-    const missing: string[] = [];
+    const missing = new Set(reupload.filter((id) => pieces.has(id)));
     for (const ids of chunked([...pieces.keys()], MAX_IDS_PER_REQUEST)) {
-      missing.push(...(await api.missingChunks(vaultId, ids)));
+      for (const id of await api.missingChunks(vaultId, ids)) missing.add(id);
     }
-    await mapLimit(missing, this.o.concurrency, async (id) => {
+    await mapLimit([...missing], this.o.concurrency, async (id) => {
       const plaintext = pieces.get(id);
       if (!plaintext) {
         throw new ProtocolError(

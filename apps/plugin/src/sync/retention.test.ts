@@ -385,6 +385,7 @@ describe("GC", () => {
     const before = server.chunkCount(vaultId);
     expect(await runGc(gcOptions(), plan, server.adminSecret)).toEqual({
       deleted: 0,
+      kept: 0,
       prunedCommits: 0,
       prunedCheckpoints: 0,
     });
@@ -413,6 +414,7 @@ describe("GC", () => {
     const result = await runGc(gcOptions(), plan, server.adminSecret);
     expect(result).toEqual({
       deleted: 2,
+      kept: 0,
       prunedCommits: 2,
       prunedCheckpoints: 0,
     });
@@ -478,6 +480,40 @@ describe("GC", () => {
     }
   });
 
+  test("the server keeps a chunk that a commit after the re-read uses", async () => {
+    const a = await device("device-A0000", { checkpointInterval: 0 });
+    await a.write("a.md", "old");
+    await a.sync();
+    await a.write("a.md", "new");
+    await a.sync();
+    await clock.advance(10 * DAY);
+    const plan = await planGc(
+      gcOptions(),
+      { mode: "days", days: 5 },
+      clock.now(),
+    );
+    expect(plan.chunksToDelete.length).toBe(1);
+    // The commit lands after runGc re-read the log, just before `POST /gc`.
+    const api = server.client("device-A0000");
+    const options: GcOptions = {
+      ...gcOptions(),
+      api: {
+        ...api,
+        gc: async (v, req, secret) => {
+          await a.write("b.md", "old");
+          await a.sync();
+          return api.gc(v, req, secret);
+        },
+      },
+    };
+    const result = await runGc(options, plan, server.adminSecret);
+    expect(result).toMatchObject({ deleted: 0, kept: 1 });
+    expect(server.gcRequests.map((r) => r.head)).toEqual([plan.head]);
+    for (const id of referencedChunks()) {
+      expect(server.hasChunk(vaultId, id)).toBe(true);
+    }
+  });
+
   test("a second GC reads the log from the checkpoint it pruned to", async () => {
     const a = await history();
     const options = gcOptions();
@@ -498,6 +534,7 @@ describe("GC", () => {
     expect(plan.chunksToDelete.length).toBe(1); // "daily wed"
     expect(await runGc(options, plan, server.adminSecret)).toEqual({
       deleted: 1,
+      kept: 0,
       prunedCommits: 1,
       prunedCheckpoints: 1,
     });

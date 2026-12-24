@@ -53,15 +53,21 @@ a put follows if the content changed too. Rename chains are joined first.
 
 **Push.** Read, hash, split into 4 MiB chunks, compute chunk IDs, ask the server
 which are missing, encrypt and upload those with 3 in flight, then send one
-encrypted commit built on `lastSeq`. A batch over 32 MiB or 500 files becomes
+encrypted commit built on `lastSeq`, with the IDs of every chunk it references
+in plaintext (`commitChunks`; the server sees them as R2 keys anyway). A batch over 32 MiB or 500 files becomes
 several commits. On a 409 the engine pulls (applying the other commits, with
 the conflict rules below), plans the changes again from the same paths, and
-retries, up to 5 times. A failed automatic push goes back on the queue and is
+retries, up to 5 times. On a 409 `missing_chunks` (GC deleted a chunk the push
+reused after the missing check) it uploads those chunks too and retries,
+within the same 5 attempts. A failed automatic push goes back on the queue and is
 retried after 30 s.
 
 **Pull.** A device with `lastSeq` 0 first loads the latest checkpoint, if any.
 Then it pages through `GET /commits?after=lastSeq`, checks the seqs are
-contiguous, decrypts each commit and applies it through the `VaultAdapter`. The
+contiguous, decrypts each commit and applies it through the `VaultAdapter`.
+`decodeCommit` rejects a commit whose plaintext chunk list (if it has one)
+differs from the chunks its changes use, so neither a device nor the server
+can use the list to hide a chunk from GC. The
 index and `lastSeq` are written after each commit. Applying a commit twice is
 harmless, because a put whose content is already there only updates the index.
 
@@ -186,14 +192,19 @@ candidates are deleted. The plan is the dry run, and the UI shows it.
    uses;
 2. uploads the checkpoint at `pruneBefore` if none is stored there;
 3. calls `POST /gc` with `pruneBefore` and the first 1000 chunk IDs, then the
-   remaining IDs in batches of 1000.
+   remaining IDs in batches of 1000. Each request carries `head`, the head the
+   re-read reached.
 
 Pruning goes first. If a later batch fails, the leftover chunks only cost
 storage, whereas chunks deleted from commits still in the log would break
 replays. The admin secret is an argument and is never stored.
 
-Limits: a chunk from a push that never committed is not in any commit, so GC
-cannot find it. A device that pushes during GC could commit a reference to a
-chunk being deleted, because it skips uploading chunks the server still has.
-The re-read narrows that window but cannot close it, so run GC while other
-devices are idle.
+Other devices can keep syncing while GC runs. VaultDO keeps a registry of
+stored chunks. Before it deletes chunks it marks them, and it refuses (409
+`missing_chunks`) any commit that lists a marked or deleted chunk, so a device
+that skipped uploading a chunk because the server still had it uploads it
+again. VaultDO also keeps any listed chunk that a commit after `head` lists,
+since GC could not have seen that use.
+
+Limit: a chunk from a push that never committed is not in any commit, so GC
+cannot find it.

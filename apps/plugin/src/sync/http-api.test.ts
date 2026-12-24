@@ -60,6 +60,22 @@ test("maps a commit 409 to the head", async () => {
   });
 });
 
+test("maps a commit 409 missing_chunks to the missing IDs", async () => {
+  const { api, requests } = client(() => ({
+    status: 409,
+    body: encode({
+      error: { code: "missing_chunks", message: "upload them" },
+      ids: [chunk],
+    }),
+  }));
+  const request = { baseSeq: 3, payload: "AA", chunks: [chunk] };
+  expect(await api.pushCommit(vaultId, request)).toEqual({
+    ok: false,
+    missing: [chunk],
+  });
+  expect(JSON.parse(String(requests[0]!.body))).toEqual(request);
+});
+
 test("puts the commit query in the URL", async () => {
   const { api, requests } = client(() => ({
     status: 200,
@@ -102,7 +118,7 @@ test("GC sends the admin secret header; listCheckpoints parses the list", async 
   );
   expect(
     await api.gc(vaultId, { chunks: [chunk], pruneBefore: 5 }, "s3cret"),
-  ).toEqual({ deleted: 1, prunedCommits: 2, prunedCheckpoints: 0 });
+  ).toEqual({ deleted: 1, kept: 0, prunedCommits: 2, prunedCheckpoints: 0 });
   expect(requests[0]).toEqual({
     method: "POST",
     url: `https://sync.example/v1/vaults/${vaultId}/gc`,

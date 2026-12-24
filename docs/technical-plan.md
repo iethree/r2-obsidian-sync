@@ -112,7 +112,7 @@ A decrypted commit:
     { op: "delete", path, prevSha256 },
     { op: "rename", from, to, prevSha256 } ] }
 ```
-- **Push:** `POST /commits {baseSeq, payload}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries.
+- **Push:** `POST /commits {baseSeq, payload, chunks}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries. `chunks` lists, in plaintext, exactly the chunk IDs the commit references (the server sees them as R2 keys anyway). VaultDO also requires each to be stored and not being deleted by GC, in the same transaction as the append; otherwise it returns `409 missing_chunks {ids}` and the client uploads them and retries. Readers reject a commit whose list differs from its decrypted changes.
 - **Pull:** `GET /commits?after=seq`.
 - **Checkpoints:** every N commits (for example 500), or when the client chooses, it uploads an encrypted full snapshot `{seq, files:{path→fileVersion}}` to R2. A new device downloads the latest checkpoint and replays the commits after it.
 - **Rollback detection:** the client stores the highest `seq` it has seen and warns if the server later reports a lower head.
@@ -131,7 +131,7 @@ A remote change conflicts when its `prevSha256` differs from the local `syncedSh
 The server cannot read commits, so GC runs on the client:
 1. Choose the commits to keep (default: all of them, with a configurable retention).
 2. Compute the set of chunks still in use.
-3. Call `POST /gc` with the chunk IDs to delete. This needs the admin secret.
+3. Call `POST /gc` with the chunk IDs to delete and the head the client read. This needs the admin secret. VaultDO marks the chunks before R2 deletes them, so commits listing them get `409 missing_chunks`. It keeps chunks that a commit after that head lists. Other devices need not be idle.
 
 Commits older than the oldest checkpoint kept can then be pruned.
 

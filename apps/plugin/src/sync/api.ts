@@ -10,9 +10,15 @@ import type {
   PutChunkResponse,
 } from "@r2os/protocol";
 
-/** The result of `POST /commits`: the new seq, or the head on a 409. */
+/**
+ * The result of `POST /commits`: the new seq; the head on a 409 for a stale
+ * `baseSeq`; or, on a 409 `missing_chunks`, the listed chunks the server does
+ * not have (GC deleted them after the missing-chunk check).
+ */
 export type PushCommitResult =
-  { ok: true; seq: number } | { ok: false; head: number };
+  | { ok: true; seq: number }
+  | { ok: false; head: number }
+  | { ok: false; missing: string[] };
 
 export interface ApiClient {
   /** `POST /v1/vaults/:v/chunks/missing`. At most `MAX_IDS_PER_REQUEST` IDs. */
@@ -25,7 +31,10 @@ export interface ApiClient {
   ): Promise<PutChunkResponse>;
   /** `GET /v1/vaults/:v/chunks/:id`. */
   getChunk(vaultId: string, id: string): Promise<Uint8Array>;
-  /** `POST /v1/vaults/:v/commits`. Accepted only if `baseSeq` is the head. */
+  /**
+   * `POST /v1/vaults/:v/commits`. Accepted only if `baseSeq` is the head and
+   * every chunk in `chunks` is stored.
+   */
   pushCommit(
     vaultId: string,
     request: PushCommitRequest,

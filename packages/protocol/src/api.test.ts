@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CommitConflictResponse,
+  CommitMissingChunksResponse,
   CreatePairingCodeResponse,
   CreateVaultRequest,
   DeviceInfo,
@@ -209,6 +210,29 @@ describe("commits", () => {
     rejects(CommitConflictResponse, {});
   });
 
+  test("push with its chunk list, and the 409 missing_chunks", () => {
+    accepts(PushCommitRequest, { baseSeq: 0, payload: bytes, chunks: [] });
+    accepts(PushCommitRequest, {
+      baseSeq: 0,
+      payload: bytes,
+      chunks: [chunkA, chunkB],
+    });
+    rejects(PushCommitRequest, { baseSeq: 0, payload: bytes, chunks: ["x"] });
+    rejects(PushCommitRequest, { baseSeq: 0, payload: bytes, chunks: chunkA });
+    const missing = {
+      error: { code: "missing_chunks", message: "upload them" },
+      ids: [chunkA],
+    };
+    accepts(CommitMissingChunksResponse, missing);
+    accepts(ErrorResponse, missing);
+    rejects(CommitMissingChunksResponse, { ...missing, ids: [] });
+    rejects(CommitMissingChunksResponse, {
+      ...missing,
+      error: { code: "other", message: "" },
+    });
+    rejects(CommitMissingChunksResponse, { head: 3 });
+  });
+
   test("list query parses strings and applies defaults", () => {
     expect(accepts(ListCommitsQuery, {})).toEqual({
       after: 0,
@@ -229,6 +253,14 @@ describe("commits", () => {
     const stored = { seq: 1, deviceId, createdAt: 1, payload: bytes };
     accepts(ListCommitsResponse, { commits: [], head: 0 });
     accepts(ListCommitsResponse, { commits: [stored], head: 5 });
+    accepts(ListCommitsResponse, {
+      commits: [{ ...stored, chunks: [chunkA] }],
+      head: 5,
+    });
+    rejects(ListCommitsResponse, {
+      commits: [{ ...stored, chunks: ["nope"] }],
+      head: 5,
+    });
     rejects(ListCommitsResponse, { commits: [{ ...stored, seq: 0 }], head: 5 });
     rejects(ListCommitsResponse, {
       commits: [{ ...stored, deviceId: undefined }],
@@ -269,7 +301,18 @@ test("gc", () => {
   rejects(GcRequest, {});
   rejects(GcRequest, { pruneBefore: -1 });
   rejects(GcRequest, { chunks: [chunkA.toUpperCase()] });
-  accepts(GcResponse, { deleted: 0, prunedCommits: 0, prunedCheckpoints: 0 });
+  accepts(GcRequest, { chunks: [chunkA], head: 7 });
+  rejects(GcRequest, { chunks: [chunkA], head: -1 });
+  // `kept` is 0 from servers that do not send it.
+  expect(
+    GcResponse.parse({ deleted: 0, prunedCommits: 0, prunedCheckpoints: 0 }),
+  ).toEqual({ deleted: 0, kept: 0, prunedCommits: 0, prunedCheckpoints: 0 });
+  rejects(GcResponse, {
+    deleted: 0,
+    kept: -1,
+    prunedCommits: 0,
+    prunedCheckpoints: 0,
+  });
   rejects(GcResponse, { deleted: -1, prunedCommits: 0, prunedCheckpoints: 0 });
   rejects(GcResponse, { deleted: 0 });
 });

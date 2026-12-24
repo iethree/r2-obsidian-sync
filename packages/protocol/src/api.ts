@@ -187,7 +187,9 @@ export type MissingChunksResponse = z.infer<typeof MissingChunksResponse>;
 /**
  * PUT /v1/vaults/:v/chunks/:id takes the encrypted chunk as the body. Chunks
  * are write-once: 201 with `created: true` if it was stored, 200 with
- * `created: false` if it already existed. GET returns the bytes.
+ * `created: false` if it already existed. GET returns the bytes. While GC is
+ * deleting that chunk, the response is 503 with error code `chunk_busy` and
+ * `Retry-After`: upload it again shortly.
  */
 export const PutChunkResponse = z.object({ created: z.boolean() });
 export type PutChunkResponse = z.infer<typeof PutChunkResponse>;
@@ -197,10 +199,19 @@ export type PutChunkResponse = z.infer<typeof PutChunkResponse>;
 /**
  * POST /v1/vaults/:v/commits. `payload` is the encrypted {@link Commit}.
  * Accepted only if `baseSeq` equals the current head.
+ *
+ * `chunks` lists, in plaintext, exactly the chunks the commit references
+ * (`commitChunks`). The server already sees chunk IDs as R2 keys, so this
+ * reveals nothing new. It accepts the commit only if every listed chunk is
+ * stored and not being deleted by GC; otherwise the response is 409
+ * {@link CommitMissingChunksResponse}. Readers check the list against the
+ * decrypted commit. Clients from before the list existed omit it; their
+ * commits are not checked.
  */
 export const PushCommitRequest = z.object({
   baseSeq: Seq,
   payload: NonEmptyBytes,
+  chunks: z.array(ChunkId).optional(),
 });
 export type PushCommitRequest = z.infer<typeof PushCommitRequest>;
 
@@ -211,6 +222,23 @@ export type PushCommitResponse = z.infer<typeof PushCommitResponse>;
 /** 409: `baseSeq` was not the head. Pull, rebase and retry. */
 export const CommitConflictResponse = z.object({ head: Seq });
 export type CommitConflictResponse = z.infer<typeof CommitConflictResponse>;
+
+/**
+ * 409 with error code `missing_chunks`: `baseSeq` was the head, but the
+ * listed chunks in `ids` are not stored (GC deleted them after the device's
+ * `chunks/missing` check, or is deleting them now). Upload them and retry.
+ * Nothing was appended.
+ */
+export const CommitMissingChunksResponse = z.object({
+  error: z.object({
+    code: z.literal("missing_chunks"),
+    message: z.string(),
+  }),
+  ids: z.array(ChunkId).min(1),
+});
+export type CommitMissingChunksResponse = z.infer<
+  typeof CommitMissingChunksResponse
+>;
 
 /** A decimal query parameter, parsed to a number. */
 const QueryInt = z
@@ -230,12 +258,18 @@ export const ListCommitsQuery = z.object({
 });
 export type ListCommitsQuery = z.output<typeof ListCommitsQuery>;
 
-/** A commit as the server stores it. It sets `deviceId` from the token. */
+/**
+ * A commit as the server stores it. It sets `deviceId` from the token.
+ * `chunks` is the push's plaintext chunk list; it is absent for commits
+ * pushed without one. Readers reject a commit whose list differs from the
+ * chunks its decrypted changes reference.
+ */
 export const StoredCommit = z.object({
   seq: Seq.min(1),
   deviceId: DeviceId,
   createdAt: Timestamp,
   payload: NonEmptyBytes,
+  chunks: z.array(ChunkId).optional(),
 });
 export type StoredCommit = z.infer<typeof StoredCommit>;
 
@@ -307,11 +341,18 @@ export function wsProtocols(deviceToken: string): string[] {
  * response is 409 with error code `no_checkpoint`. Needs the
  * `X-R2OS-Admin-Secret` header as well as the device token. This is the only
  * route that deletes anything.
+ *
+ * `head` is the head of the log the client read to choose `chunks`. The
+ * server keeps any listed chunk that a commit after `head` lists, since the
+ * client could not have seen that use. Without `head`, every listed chunk is
+ * deleted. Once GC starts on a chunk, commits that list it get 409
+ * `missing_chunks` until it is uploaded again.
  */
 export const GcRequest = z
   .object({
     chunks: ChunkIdList.default([]),
     pruneBefore: Seq.optional(),
+    head: Seq.optional(),
   })
   .refine((r) => r.chunks.length > 0 || r.pruneBefore !== undefined, {
     message: "give chunks to delete, pruneBefore, or both",
@@ -320,10 +361,13 @@ export type GcRequest = z.infer<typeof GcRequest>;
 
 /**
  * `deleted`: how many of the listed chunks existed and were deleted.
+ * `kept`: how many listed chunks were kept because a commit after `head`
+ * lists them (0 from servers older than `head`).
  * `prunedCommits` and `prunedCheckpoints`: how many were pruned.
  */
 export const GcResponse = z.object({
   deleted: z.int().nonnegative(),
+  kept: z.int().nonnegative().default(0),
   prunedCommits: z.int().nonnegative(),
   prunedCheckpoints: z.int().nonnegative(),
 });

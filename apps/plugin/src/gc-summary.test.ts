@@ -24,7 +24,7 @@ test("summarises what GC will delete", () => {
     "1 older checkpoint will be deleted.",
     "2 stored pieces of old file versions will be deleted; 1 piece that retained versions use will stay.",
     "Devices that have not synced since then catch up from the checkpoint. Edits they have not uploaded are kept, but may turn into conflict copies.",
-    "Run this while your other devices are idle. Deleting cannot be undone.",
+    "Other devices can keep syncing: if one needs a piece that is being deleted, it uploads it again. Deleting cannot be undone.",
   ]);
 });
 
@@ -50,6 +50,21 @@ test("says when there is nothing to do", () => {
 
 test("summarises the result", () => {
   expect(
-    gcResultSummary({ deleted: 1, prunedCommits: 2, prunedCheckpoints: 0 }),
+    gcResultSummary({
+      deleted: 1,
+      kept: 0,
+      prunedCommits: 2,
+      prunedCheckpoints: 0,
+    }),
   ).toBe("Cleanup done: removed 2 commits, 0 checkpoints and 1 stored piece.");
+  expect(
+    gcResultSummary({
+      deleted: 3,
+      kept: 1,
+      prunedCommits: 0,
+      prunedCheckpoints: 0,
+    }),
+  ).toBe(
+    "Cleanup done: removed 0 commits, 0 checkpoints and 3 stored pieces. Kept 1 piece that versions synced during cleanup use.",
+  );
 });

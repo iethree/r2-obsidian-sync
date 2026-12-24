@@ -19,6 +19,13 @@ export class MemoryBucket implements BlobStore {
   readonly objects = new Map<string, StoredObject>();
   /** Every key passed to `delete`, in order. */
   readonly deletedKeys: string[] = [];
+  /** Every key passed to `head`, in order. */
+  readonly headKeys: string[] = [];
+  /**
+   * Runs after each `put` returns, before its caller resumes, so a test can
+   * slip another request in between.
+   */
+  afterPut: ((key: string) => Promise<void>) | undefined;
 
   /** @param pageSize keys per `list` page (R2's is 1000). */
   constructor(
@@ -27,6 +34,7 @@ export class MemoryBucket implements BlobStore {
   ) {}
 
   async head(key: string): Promise<BlobInfo | null> {
+    this.headKeys.push(key);
     const object = this.objects.get(key);
     return object ? info(object) : null;
   }
@@ -49,14 +57,18 @@ export class MemoryBucket implements BlobStore {
     ) {
       throw new Error(`MemoryBucket supports only If-None-Match: *`);
     }
-    if (this.objects.has(key)) return null;
-    const object = {
-      bytes: new Uint8Array(value.slice(0)),
-      uploaded: this.now(),
-      contentType: options.httpMetadata.contentType,
-    };
-    this.objects.set(key, object);
-    return info(object);
+    let result: BlobInfo | null = null;
+    if (!this.objects.has(key)) {
+      const object = {
+        bytes: new Uint8Array(value.slice(0)),
+        uploaded: this.now(),
+        contentType: options.httpMetadata.contentType,
+      };
+      this.objects.set(key, object);
+      result = info(object);
+    }
+    await this.afterPut?.(key);
+    return result;
   }
 
   async delete(keys: string[]): Promise<void> {

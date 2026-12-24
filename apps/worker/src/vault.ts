@@ -1,8 +1,25 @@
 // VaultDO's logic (§4.1, §4.4, §5.1): the vault's commit log, its checkpoint
-// records and pruning. There is one VaultDO instance per vault, so it is the
-// single writer that gives commits their seq. Chunk and checkpoint bytes live
-// in R2; the routes handle those. Written against `SqlExecutor` and `Clock` so
-// it runs under `bun test` with `bun:sqlite`.
+// records, pruning and the chunk registry. There is one VaultDO instance per
+// vault, so it is the single writer that gives commits their seq. Chunk and
+// checkpoint bytes live in R2; the routes handle those. Written against
+// `SqlExecutor` and `Clock` so it runs under `bun test` with `bun:sqlite`.
+//
+// The chunk registry closes the race between GC and a device reusing a
+// chunk. Each chunk ID has a row once a route has seen it:
+//
+// - `stored`: the object is in R2 and no GC is deleting it. Chunk PUTs record
+//   this; so do `chunks/missing` and commits for chunks stored before the
+//   registry existed, after an R2 head (`adoptChunks`).
+// - `deleting`: a GC marked it and is deleting the object now.
+// - `deleted`: a tombstone with the generation of the GC that deleted it. The
+//   object may be gone.
+//
+// A commit is accepted only if every chunk it lists is `stored`, in the same
+// transaction that appends it, so GC can never delete a chunk between the
+// check and the append. GC skips chunks a commit after its `head` lists
+// (`ref_seq`), so it never deletes a chunk of a commit it did not see. A PUT
+// that finds a tombstone may have written before the GC's delete, so it must
+// write again and confirm with the tombstone's generation (`recordChunk`).
 
 import type {
   CheckpointInfo,
@@ -27,9 +44,57 @@ export interface VaultState {
   prunedBefore: number;
 }
 
-/** `ok: false` means `baseSeq` was not the head; `head` is the current head. */
+/**
+ * `ok: false` with `head`: `baseSeq` was not the head; `head` is the current
+ * head. With `missing`: some listed chunks are not `stored`. `missing` are
+ * known to be gone or going; `unknown` have no registry row, so the caller
+ * may check R2, adopt the ones that exist and try again.
+ */
 export type PushCommitResult =
-  { ok: true; seq: number } | { ok: false; head: number };
+  | { ok: true; seq: number }
+  | { ok: false; head: number }
+  | { ok: false; missing: string[]; unknown: string[] };
+
+/** The registry's view of some chunk IDs. Every ID is in exactly one list. */
+export interface ChunkClasses {
+  stored: string[];
+  /** Being deleted, or deleted. */
+  gone: string[];
+  /** No row: the registry has never seen them. Ask R2. */
+  unknown: string[];
+}
+
+/**
+ * What a chunk PUT learns after writing to R2. `ok`: the chunk is `stored`.
+ * `busy`: a GC is deleting it now; try later. `retry`: a GC deleted it, maybe
+ * after this PUT's write, so write again and record with `generation`.
+ */
+export type RecordChunkResult =
+  | { status: "ok" }
+  | { status: "busy" }
+  | { status: "retry"; generation: number };
+
+/** What `beginChunkDelete` decided. */
+export interface ChunkDeletePlan {
+  /** Marked `deleting`: delete these from R2, then `finishChunkDelete`. */
+  delete: string[];
+  /** Kept because a commit after the GC's head lists them. */
+  kept: string[];
+  /** The part of `delete` that was `stored`, so is in R2 for sure. */
+  stored: string[];
+}
+
+/**
+ * A `deleting` row older than this is treated as a tombstone: its GC
+ * request failed before `finishChunkDelete`, and its R2 delete is long over.
+ */
+export const STALE_DELETE_MS = 15 * 60 * 1000;
+
+/**
+ * Tombstones older than this are dropped when the next GC starts. No PUT
+ * runs this long, and without the row an ID is checked in R2 again.
+ */
+export const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * `exists`: that seq already has a checkpoint. `pruned`: GC has pruned
@@ -52,7 +117,9 @@ export interface VaultApi {
   state(): Promise<VaultState>;
   /**
    * Appends a commit by `deviceId` if `baseSeq` is the head, with seq
-   * `head + 1`, and tells the vault's WebSockets the new head.
+   * `head + 1`, and tells the vault's WebSockets the new head. If the
+   * request lists `chunks`, every one must be `stored`; the commit then
+   * becomes their `ref_seq`.
    */
   pushCommit(
     deviceId: string,
@@ -74,6 +141,25 @@ export interface VaultApi {
    * Only `POST gc` calls this.
    */
   prune(before: number): Promise<PruneResult | null>;
+  /** Sorts chunk IDs by registry state. */
+  classifyChunks(ids: string[]): Promise<ChunkClasses>;
+  /**
+   * Records chunks that an R2 head found, if they still have no row (a GC
+   * that started since leaves one). Returns the IDs now `stored`.
+   */
+  adoptChunks(ids: string[]): Promise<string[]>;
+  /**
+   * Records a chunk a PUT has just written to R2. `generation` is the one a
+   * previous `retry` gave, after writing again.
+   */
+  recordChunk(id: string, generation?: number): Promise<RecordChunkResult>;
+  /**
+   * Starts GC of `ids`: marks them `deleting`, except `stored` ones a commit
+   * after `head` lists. With no `head`, none are kept.
+   */
+  beginChunkDelete(ids: string[], head?: number): Promise<ChunkDeletePlan>;
+  /** Turns `deleting` rows of `ids` into tombstones once R2 deleted them. */
+  finishChunkDelete(ids: string[]): Promise<void>;
 }
 
 const MIGRATIONS = [
@@ -96,6 +182,19 @@ const MIGRATIONS = [
       created_at INTEGER NOT NULL
     )`,
   ],
+  [
+    // The push's plaintext chunk list as JSON; NULL if it had none.
+    "ALTER TABLE commits ADD COLUMN chunks TEXT",
+    // Counts GC starts; tombstones carry the one that made them.
+    "ALTER TABLE vault_state ADD COLUMN delete_generation INTEGER NOT NULL DEFAULT 0",
+    `CREATE TABLE chunks (
+      id TEXT PRIMARY KEY,
+      state TEXT NOT NULL CHECK (state IN ('stored', 'deleting', 'deleted')),
+      ref_seq INTEGER NOT NULL DEFAULT 0,
+      generation INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    )`,
+  ],
 ];
 
 type CommitRow = {
@@ -103,6 +202,14 @@ type CommitRow = {
   device_id: string;
   created_at: number;
   payload: string;
+  chunks: string | null;
+};
+type ChunkState = "stored" | "deleting" | "deleted";
+type ChunkRow = {
+  id: string;
+  state: ChunkState;
+  generation: number;
+  updated_at: number;
 };
 type CheckpointRow = { seq: number; size: number; created_at: number };
 
@@ -129,19 +236,34 @@ export class VaultService implements VaultApi {
 
   async pushCommit(
     deviceId: string,
-    { baseSeq, payload }: PushCommitRequest,
+    { baseSeq, payload, chunks }: PushCommitRequest,
   ): Promise<PushCommitResult> {
+    const listed = chunks === undefined ? null : JSON.stringify(chunks);
     const result = this.sql.transaction((): PushCommitResult => {
       const { head } = this.readState();
       if (baseSeq !== head) return { ok: false, head };
+      if (chunks !== undefined) {
+        const { gone, unknown } = this.classify(chunks);
+        if (gone.length > 0 || unknown.length > 0) {
+          return { ok: false, missing: gone, unknown };
+        }
+      }
       const seq = head + 1;
       this.sql.exec(
-        "INSERT INTO commits (seq, device_id, created_at, payload) VALUES (?, ?, ?, ?)",
+        "INSERT INTO commits (seq, device_id, created_at, payload, chunks) VALUES (?, ?, ?, ?, ?)",
         seq,
         deviceId,
         this.clock.now(),
         payload,
+        listed,
       );
+      if (listed !== null) {
+        this.sql.exec(
+          "UPDATE chunks SET ref_seq = ? WHERE id IN (SELECT value FROM json_each(?))",
+          seq,
+          listed,
+        );
+      }
       this.sql.exec("UPDATE vault_state SET head = ? WHERE id = 1", seq);
       return { ok: true, seq };
     });
@@ -158,7 +280,7 @@ export class VaultService implements VaultApi {
     // Size the page from payload lengths first, so a page of large commits is
     // never read into memory whole.
     const sizes = this.sql.exec<{ seq: number; size: number }>(
-      "SELECT seq, length(payload) AS size FROM commits WHERE seq > ? ORDER BY seq LIMIT ?",
+      "SELECT seq, length(payload) + coalesce(length(chunks), 0) AS size FROM commits WHERE seq > ? ORDER BY seq LIMIT ?",
       after,
       limit,
     );
@@ -171,16 +293,22 @@ export class VaultService implements VaultApi {
     }
     const commits = this.sql
       .exec<CommitRow>(
-        "SELECT seq, device_id, created_at, payload FROM commits WHERE seq > ? AND seq <= ? ORDER BY seq",
+        "SELECT seq, device_id, created_at, payload, chunks FROM commits WHERE seq > ? AND seq <= ? ORDER BY seq",
         after,
         last,
       )
-      .map((row): StoredCommit => ({
-        seq: row.seq,
-        deviceId: row.device_id,
-        createdAt: row.created_at,
-        payload: row.payload,
-      }));
+      .map((row): StoredCommit => {
+        const commit: StoredCommit = {
+          seq: row.seq,
+          deviceId: row.device_id,
+          createdAt: row.created_at,
+          payload: row.payload,
+        };
+        if (row.chunks !== null) {
+          commit.chunks = JSON.parse(row.chunks) as string[];
+        }
+        return commit;
+      });
     return { commits, head };
   }
 
@@ -246,6 +374,142 @@ export class VaultService implements VaultApi {
       );
       return { commits, checkpoints };
     });
+  }
+
+  async classifyChunks(ids: string[]): Promise<ChunkClasses> {
+    return this.classify(ids);
+  }
+
+  async adoptChunks(ids: string[]): Promise<string[]> {
+    if (ids.length === 0) return [];
+    const list = JSON.stringify([...new Set(ids)]);
+    return this.sql.transaction(() => {
+      // `WHERE true` lets SQLite parse the upsert clause after a SELECT.
+      this.sql.exec(
+        "INSERT INTO chunks (id, state, updated_at) SELECT value, 'stored', ? FROM json_each(?) WHERE true ON CONFLICT (id) DO NOTHING",
+        this.clock.now(),
+        list,
+      );
+      return this.sql
+        .exec<{ id: string }>(
+          "SELECT id FROM chunks WHERE state = 'stored' AND id IN (SELECT value FROM json_each(?))",
+          list,
+        )
+        .map((r) => r.id);
+    });
+  }
+
+  async recordChunk(
+    id: string,
+    generation?: number,
+  ): Promise<RecordChunkResult> {
+    return this.sql.transaction((): RecordChunkResult => {
+      const now = this.clock.now();
+      const row = this.sql.exec<ChunkRow>(
+        "SELECT id, state, generation, updated_at FROM chunks WHERE id = ?",
+        id,
+      )[0];
+      if (row && this.isGone(row, now)) {
+        if (row.state === "deleting") return { status: "busy" };
+        // A tombstone. Only a write made after seeing it is sure to be
+        // after the GC's delete.
+        if (generation !== row.generation) {
+          return { status: "retry", generation: row.generation };
+        }
+      }
+      this.sql.exec(
+        "INSERT INTO chunks (id, state, updated_at) VALUES (?, 'stored', ?) ON CONFLICT (id) DO UPDATE SET state = 'stored', updated_at = excluded.updated_at",
+        id,
+        now,
+      );
+      return { status: "ok" };
+    });
+  }
+
+  async beginChunkDelete(
+    ids: string[],
+    head?: number,
+  ): Promise<ChunkDeletePlan> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return { delete: [], kept: [], stored: [] };
+    return this.sql.transaction((): ChunkDeletePlan => {
+      const now = this.clock.now();
+      this.sql.exec(
+        "DELETE FROM chunks WHERE state = 'deleted' AND updated_at < ?",
+        now - TOMBSTONE_TTL_MS,
+      );
+      const keep = new Set(
+        head === undefined
+          ? []
+          : this.sql
+              .exec<{ id: string }>(
+                "SELECT id FROM chunks WHERE state = 'stored' AND ref_seq > ? AND id IN (SELECT value FROM json_each(?))",
+                head,
+                JSON.stringify(unique),
+              )
+              .map((r) => r.id),
+      );
+      const plan: ChunkDeletePlan = { delete: [], kept: [], stored: [] };
+      for (const id of unique)
+        (keep.has(id) ? plan.kept : plan.delete).push(id);
+      if (plan.delete.length === 0) return plan;
+      plan.stored = this.classify(plan.delete).stored;
+      this.sql.exec(
+        "UPDATE vault_state SET delete_generation = delete_generation + 1 WHERE id = 1",
+      );
+      const { generation } = this.sql.exec<{ generation: number }>(
+        "SELECT delete_generation AS generation FROM vault_state WHERE id = 1",
+      )[0]!;
+      this.sql.exec(
+        "INSERT INTO chunks (id, state, generation, updated_at) SELECT value, 'deleting', ?, ? FROM json_each(?) WHERE true ON CONFLICT (id) DO UPDATE SET state = 'deleting', generation = excluded.generation, updated_at = excluded.updated_at",
+        generation,
+        now,
+        JSON.stringify(plan.delete),
+      );
+      return plan;
+    });
+  }
+
+  async finishChunkDelete(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    this.sql.exec(
+      "UPDATE chunks SET state = 'deleted', updated_at = ? WHERE state = 'deleting' AND id IN (SELECT value FROM json_each(?))",
+      this.clock.now(),
+      JSON.stringify(ids),
+    );
+  }
+
+  private classify(ids: string[]): ChunkClasses {
+    const unique = [...new Set(ids)];
+    const result: ChunkClasses = { stored: [], gone: [], unknown: [] };
+    if (unique.length === 0) return result;
+    const now = this.clock.now();
+    const rows = new Map(
+      this.sql
+        .exec<ChunkRow>(
+          "SELECT id, state, generation, updated_at FROM chunks WHERE id IN (SELECT value FROM json_each(?))",
+          JSON.stringify(unique),
+        )
+        .map((r) => [r.id, r]),
+    );
+    for (const id of unique) {
+      const row = rows.get(id);
+      if (!row) result.unknown.push(id);
+      else if (this.isGone(row, now)) result.gone.push(id);
+      else result.stored.push(id);
+    }
+    return result;
+  }
+
+  /**
+   * True unless the row is `stored`. A `deleting` row past
+   * {@link STALE_DELETE_MS} is reported as a tombstone, in place.
+   */
+  private isGone(row: ChunkRow, now: number): boolean {
+    if (row.state === "deleting" && now - row.updated_at > STALE_DELETE_MS) {
+      row.state = "deleted";
+    }
+    return row.state !== "stored";
   }
 
   private readState(): VaultState {

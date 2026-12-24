@@ -14,6 +14,7 @@ import {
   Change,
   Checkpoint,
   Commit,
+  commitChunks,
   DeviceWrap,
   FileVersion,
   Keyring,
@@ -222,6 +223,27 @@ describe("Commit", () => {
     rejects(Commit, { ...commit, baseSeq: 1.5 });
     rejects(Commit, { ...commit, ts: "yesterday" });
     rejects(Commit, { ...commit, id: undefined });
+  });
+
+  test("commitChunks lists the puts' chunks once each, in order", () => {
+    const parsed = accepts(Commit, {
+      ...commit,
+      changes: [
+        { ...put, chunks: [chunkB], size: 1 },
+        del,
+        {
+          ...put,
+          path: "b.md",
+          chunks: [chunkA, chunkB],
+          size: CHUNK_SIZE + 1,
+        },
+        rename,
+      ],
+    });
+    expect(commitChunks(parsed)).toEqual([chunkB, chunkA]);
+    expect(
+      commitChunks({ changes: [del, rename] as Commit["changes"] }),
+    ).toEqual([]);
   });
 });
 

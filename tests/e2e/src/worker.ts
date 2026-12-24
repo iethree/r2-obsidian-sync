@@ -71,6 +71,11 @@ export class InProcessWorker {
   readonly bucket = new MemoryBucket();
   readonly env: Env;
   readonly requests: LoggedRequest[] = [];
+  /**
+   * Runs before each request reaches the Worker, so a test can slip other
+   * requests in at an exact point. Requests it makes go through it too.
+   */
+  beforeFetch: ((request: Request) => Promise<void>) | undefined;
   private account: AccountObject | undefined;
   private readonly vaults = new Map<string, VaultObject>();
 
@@ -101,6 +106,7 @@ export class InProcessWorker {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const auth = request.headers.get("Authorization");
+    await this.beforeFetch?.(request);
     const response = await worker.fetch(request, this.env);
     this.requests.push({
       method: request.method,

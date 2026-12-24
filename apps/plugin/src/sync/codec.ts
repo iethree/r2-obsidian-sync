@@ -14,6 +14,7 @@ import {
   bytesToBase64Url,
   Checkpoint,
   Commit,
+  commitChunks,
   type StoredCommit,
 } from "@r2os/protocol";
 import { ProtocolError } from "./errors.ts";
@@ -46,7 +47,10 @@ export function encodeCommit(
 /**
  * Opens a stored commit and validates it. Throws `DecryptionError` if the
  * payload was tampered with or moved to another seq, and `ProtocolError` if it
- * decrypts but is not a valid commit for that seq.
+ * decrypts but is not a valid commit for that seq, or if the server's
+ * plaintext chunk list (when there is one) is not the set of chunks the
+ * commit references. The server checks that list against GC, so a list that
+ * hid a chunk would let GC delete it unnoticed.
  */
 export function decodeCommit(
   keys: MetaKey,
@@ -63,6 +67,15 @@ export function decodeCommit(
     throw new ProtocolError(
       `commit ${stored.seq} says it was built on ${commit.baseSeq}`,
     );
+  }
+  if (stored.chunks !== undefined) {
+    const listed = new Set(stored.chunks);
+    const used = commitChunks(commit);
+    if (listed.size !== used.length || !used.every((id) => listed.has(id))) {
+      throw new ProtocolError(
+        `commit ${stored.seq} lists chunks other than the ones it uses`,
+      );
+    }
   }
   return commit;
 }

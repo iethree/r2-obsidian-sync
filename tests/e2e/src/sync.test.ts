@@ -524,6 +524,7 @@ describe("retention and GC", () => {
     expect(plan.checkpoint).toBeNull(); // the engine's checkpoint is used
     expect(await runGc(gcOptions(s), plan, ADMIN_SECRET)).toEqual({
       deleted: plan.chunksToDelete.length,
+      kept: 0,
       prunedCommits: 5,
       prunedCheckpoints: 1,
     });
@@ -555,6 +556,79 @@ describe("retention and GC", () => {
     expect(b.vault.snapshot()).toEqual(expected);
     await a.sync();
     expect(a.vault.snapshot()).toEqual(expected);
+  });
+
+  test("GC between a device's missing check and its commit: the device uploads the chunk again", async () => {
+    const t0 = Date.UTC(2026, 0, 5, 9);
+    setSystemTime(t0);
+    const s = await twoDevices({ checkpointInterval: 0 });
+    const { a, b, vault } = s;
+    const { vaultId } = vault;
+    await a.write("old.md", "shared text");
+    await a.sync();
+    await a.vault.delete("old.md");
+    await a.sync();
+    await b.sync();
+    const shared = chunkId(vault.keys.id, enc("shared text"));
+    setSystemTime(t0 + 10 * DAY);
+
+    // b writes the same bytes again. Its missing check finds the chunk, so
+    // it skips the upload. Just as its commit arrives, GC (which read the
+    // whole log) deletes that chunk, since no retained version uses it.
+    await b.write("again.md", "shared text");
+    await b.settle();
+    let gcResult: GcResponse | undefined;
+    worker.beforeFetch = async (request) => {
+      const fromB =
+        request.headers.get("Authorization") ===
+        `Bearer ${b.account.deviceToken}`;
+      if (gcResult || !fromB || request.method !== "POST") return;
+      if (new URL(request.url).pathname !== routes.commits(vaultId)) return;
+      const plan = await planGc(
+        gcOptions(s),
+        { mode: "days", days: 1 },
+        Date.now(),
+      );
+      expect(plan.chunksToDelete).toEqual([shared]);
+      gcResult = await runGc(gcOptions(s), plan, ADMIN_SECRET);
+    };
+    const before = worker.requests.length;
+    await b.sync();
+    worker.beforeFetch = undefined;
+
+    expect(gcResult).toEqual({
+      deleted: 1,
+      kept: 0,
+      prunedCommits: 1,
+      prunedCheckpoints: 0,
+    });
+    // The commit was refused instead of pointing at a deleted chunk; b
+    // uploaded the chunk again and the retry landed.
+    expect(
+      worker.requests
+        .slice(before)
+        .filter((r) => r.token === b.account.deviceToken)
+        .map((r) => `${r.method} ${r.path} ${r.status}`),
+    ).toEqual([
+      `GET ${routes.commits(vaultId)}?after=2 200`,
+      `POST ${routes.missingChunks(vaultId)} 200`,
+      `POST ${routes.commits(vaultId)} 409`,
+      `POST ${routes.missingChunks(vaultId)} 200`,
+      `PUT ${routes.chunk(vaultId, shared)} 201`,
+      `POST ${routes.commits(vaultId)} 201`,
+    ]);
+    expect(b.events.filter((e) => e.type === "error")).toEqual([]);
+    expect(storedChunks(vaultId).has(chunkKey(vaultId, shared))).toBe(true);
+    for (const key of await referencedChunks(s)) {
+      expect(storedChunks(vaultId).has(key)).toBe(true);
+    }
+
+    // Every device, including a fresh one, can read the file.
+    await a.sync();
+    expect(a.vault.snapshot()).toEqual({ "again.md": "shared text" });
+    const c = await addDevice(a.account);
+    await c.sync();
+    expect(c.vault.snapshot()).toEqual({ "again.md": "shared text" });
   });
 
   test("GC deletes only the chunks no retained version uses", async () => {
