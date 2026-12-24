@@ -4,6 +4,13 @@ Syncs Obsidian vaults to a Cloudflare R2 bucket with end-to-end, post-quantum
 encryption. See [spec.md](spec.md) for the requirements and
 [docs/technical-plan.md](docs/technical-plan.md) for the design.
 
+## Getting started
+
+1. [Deploy the Worker](docs/deploy.md): create the R2 bucket, set
+   `ADMIN_SECRET`, run `wrangler deploy` and find the Worker URL.
+2. [Install the plugin](docs/install.md): build it, install it by hand or with
+   BRAT on desktop and mobile, set up the first device, and pair the others.
+
 ## Layout
 
 A [Bun workspaces](https://bun.com/docs/pm/workspaces) monorepo:
