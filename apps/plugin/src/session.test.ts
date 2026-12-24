@@ -16,7 +16,14 @@ import { TestDevice } from "./sync/testing/device.ts";
 import { FakeServer } from "./sync/testing/fake-server.ts";
 import { ManualClock } from "./sync/testing/manual-clock.ts";
 import { MemoryVault } from "./sync/testing/memory-vault.ts";
-import { NetworkError } from "./transport.ts";
+import type { RequestUrlParam, RequestUrlResponse } from "obsidian";
+import { HttpApiClient } from "./sync/http-api.ts";
+import {
+  type AbandonableTransport,
+  NetworkError,
+  requestUrlTransport,
+  toArrayBuffer,
+} from "./transport.ts";
 
 const vaultId = "vault_0123456789";
 let keys: VaultSubkeys;
@@ -343,6 +350,167 @@ describe("failures", () => {
     await h.session.pull();
     expect(h.session.problem?.kind).toBe("error");
     expect(h.events.some((e) => e.type === "rollback")).toBe(true);
+  });
+});
+
+/**
+ * The plugin's real transport over the fake server, except that while `hang`
+ * is set, requests never get an answer (like one a phone suspended).
+ */
+function hangingApi(deviceId = "device-A0000") {
+  const serve = server.transport();
+  const state = { hang: false, hung: 0 };
+  const requestUrl = async (
+    req: RequestUrlParam,
+  ): Promise<RequestUrlResponse> => {
+    if (state.hang) {
+      state.hung++;
+      return new Promise(() => {});
+    }
+    const headers = { ...req.headers };
+    if (req.contentType) headers["Content-Type"] = req.contentType;
+    const body =
+      req.body instanceof ArrayBuffer ? new Uint8Array(req.body) : req.body;
+    const res = await serve({
+      method: req.method as "GET",
+      url: req.url,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+    });
+    return {
+      status: res.status,
+      headers: {},
+      arrayBuffer: toArrayBuffer(res.body),
+      json: null,
+      text: "",
+    };
+  };
+  const transport: AbandonableTransport = requestUrlTransport(requestUrl, {
+    clock,
+  });
+  const api = new HttpApiClient({
+    baseUrl: "https://s.test",
+    deviceToken: deviceId,
+    transport,
+  });
+  return { state, transport, api };
+}
+
+/** Lets the engine run until `done` holds. */
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 1000 && !done(); i++) {
+    await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+  }
+  expect(done()).toBe(true);
+}
+
+describe("hung requests", () => {
+  test("a hung pull times out as offline, and the next sync succeeds", async () => {
+    const { state, transport, api } = hangingApi();
+    const h = await harness({
+      api,
+      session: { abandonRequests: () => transport.abandonPending() },
+    });
+    state.hang = true;
+    let started = false;
+    const start = h.session.start().then(() => (started = true));
+    await until(() => state.hung > 0);
+    expect(h.session.busy).toBe(true);
+    await clock.advance(31_000);
+    await start;
+    expect(started).toBe(true);
+    expect(h.session.problem?.kind).toBe("offline");
+    expect(h.session.problem?.message).toContain("timed out");
+    expect(h.session.busy).toBe(false);
+
+    state.hang = false;
+    const b = await otherDevice();
+    await b.write("x.md", "x");
+    await b.settle();
+    await b.engine.flush();
+    await h.session.syncNow();
+    expect(h.session.problem).toBeNull();
+    expect(h.vault.text("x.md")).toBe("x");
+  });
+
+  test("a hung upload times out, and the engine's retry pushes it", async () => {
+    const { state, api } = hangingApi();
+    const h = await harness({ api });
+    await h.session.start();
+    await h.vault.writeText("a.md", "typed");
+    await h.settle();
+    state.hang = true;
+    await clock.advance(2000); // The debounce: the push starts and hangs.
+    await until(() => state.hung > 0);
+    // 30 s, plus a little for the request body.
+    await clock.advance(31_000);
+    await until(() => h.session.problem !== null);
+    expect(h.session.problem?.kind).toBe("offline");
+    expect(h.session.pending).toBe(1);
+
+    state.hang = false;
+    await clock.advance(30_000); // The engine's retry delay.
+    await h.settle();
+    expect(server.head(vaultId)).toBe(1);
+    expect(h.session.pending).toBe(0);
+    expect(h.session.problem).toBeNull();
+  });
+
+  test("visible after hidden abandons a background push that hung, and pushes at once", async () => {
+    const { state, transport, api } = hangingApi();
+    const h = await harness({
+      api,
+      session: { abandonRequests: () => transport.abandonPending() },
+    });
+    await h.session.start();
+    await h.vault.writeText("a.md", "typed before leaving");
+    await h.settle();
+    state.hang = true;
+    const hidden = h.session.hidden();
+    await until(() => state.hung > 0);
+    // Back in the foreground, long before any timeout.
+    state.hang = false;
+    await h.session.visible();
+    await hidden;
+    expect(server.head(vaultId)).toBe(1);
+    expect(h.session.pending).toBe(0);
+    expect(h.session.problem).toBeNull();
+  });
+
+  test("visible after hidden pulls again instead of joining a hung pull", async () => {
+    const { state, transport, api } = hangingApi();
+    const h = await harness({
+      api,
+      session: { abandonRequests: () => transport.abandonPending() },
+    });
+    await h.session.start();
+    const b = await otherDevice();
+    await b.write("x.md", "x");
+    await b.settle();
+    await b.engine.flush();
+    state.hang = true;
+    const tick = h.session.tick();
+    await until(() => state.hung > 0);
+    void h.session.hidden();
+    state.hang = false;
+    await h.session.visible();
+    await tick;
+    expect(h.vault.text("x.md")).toBe("x");
+    expect(h.session.problem).toBeNull();
+  });
+
+  test("visible without hidden (back online) leaves pending requests alone", async () => {
+    let abandoned = 0;
+    const h = await harness({
+      session: { abandonRequests: () => abandoned++ },
+    });
+    await h.session.start();
+    await h.session.visible();
+    expect(abandoned).toBe(0);
+    await h.session.hidden();
+    await h.session.visible();
+    await h.session.visible();
+    expect(abandoned).toBe(1);
   });
 });
 

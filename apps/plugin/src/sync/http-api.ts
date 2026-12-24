@@ -11,6 +11,8 @@ import {
   LatestCheckpointResponse,
   ListCheckpointsResponse,
   ListCommitsResponse,
+  MAX_CHECKPOINT_OBJECT_BYTES,
+  MAX_CHUNK_OBJECT_BYTES,
   MissingChunksResponse,
   OCTET_STREAM,
   type PushCommitRequest,
@@ -25,6 +27,11 @@ export interface HttpRequest {
   url: string;
   headers: Record<string, string>;
   body?: string | Uint8Array<ArrayBuffer>;
+  /**
+   * The largest response expected, in bytes, for downloads such as chunks. A
+   * transport with timeouts waits longer for a bigger one.
+   */
+  responseBytes?: number;
 }
 
 export interface HttpResponse {
@@ -87,7 +94,11 @@ export class HttpApiClient implements GcApiClient {
   }
 
   async getChunk(vaultId: string, id: string): Promise<Uint8Array> {
-    return this.bytes(await this.send("GET", routes.chunk(vaultId, id)));
+    return this.bytes(
+      await this.send("GET", routes.chunk(vaultId, id), undefined, {
+        responseBytes: MAX_CHUNK_OBJECT_BYTES,
+      }),
+    );
   }
 
   async pushCommit(
@@ -114,7 +125,11 @@ export class HttpApiClient implements GcApiClient {
   }
 
   async getCheckpoint(vaultId: string, seq: number): Promise<Uint8Array> {
-    return this.bytes(await this.send("GET", routes.checkpoint(vaultId, seq)));
+    return this.bytes(
+      await this.send("GET", routes.checkpoint(vaultId, seq), undefined, {
+        responseBytes: MAX_CHECKPOINT_OBJECT_BYTES,
+      }),
+    );
   }
 
   async putCheckpoint(
@@ -132,7 +147,7 @@ export class HttpApiClient implements GcApiClient {
 
   async gc(vaultId: string, request: GcRequest, adminSecret: string) {
     const res = await this.send("POST", routes.gc(vaultId), request, {
-      [ADMIN_SECRET_HEADER]: adminSecret,
+      headers: { [ADMIN_SECRET_HEADER]: adminSecret },
     });
     return this.json(res, GcResponse);
   }
@@ -141,10 +156,13 @@ export class HttpApiClient implements GcApiClient {
     method: HttpRequest["method"],
     path: string,
     body?: unknown,
-    extraHeaders: Record<string, string> = {},
+    extra: {
+      headers?: Record<string, string>;
+      responseBytes?: number;
+    } = {},
   ): Promise<HttpResponse> {
     const headers: Record<string, string> = {
-      ...extraHeaders,
+      ...extra.headers,
       Authorization: `Bearer ${this.options.deviceToken}`,
     };
     let encoded: HttpRequest["body"];
@@ -160,6 +178,9 @@ export class HttpApiClient implements GcApiClient {
       url: this.baseUrl + path,
       headers,
       body: encoded,
+      ...(extra.responseBytes !== undefined
+        ? { responseBytes: extra.responseBytes }
+        : {}),
     });
   }
 

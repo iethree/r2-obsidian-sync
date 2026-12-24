@@ -54,11 +54,11 @@ import { statusView, type StatusView } from "./status.ts";
 import type { SyncEvent } from "./sync/engine.ts";
 import { SyncEngine } from "./sync/engine.ts";
 import type { GcOptions } from "./sync/gc.ts";
-import { HttpApiClient, type HttpTransport } from "./sync/http-api.ts";
+import { HttpApiClient } from "./sync/http-api.ts";
 import { VersionHistory } from "./sync/history.ts";
 import { IndexedDbIndexStore } from "./sync/index-store.ts";
 import { ProgressMeter } from "./sync/progress.ts";
-import { requestUrlTransport } from "./transport.ts";
+import { type AbandonableTransport, requestUrlTransport } from "./transport.ts";
 import { registerBenchmarkCommand } from "./ui/benchmark-modal.ts";
 import { ConflictsModal, type ConflictEntry } from "./ui/conflicts-modal.ts";
 import { GcModal } from "./ui/gc-modal.ts";
@@ -89,7 +89,7 @@ export default class R2SyncPlugin extends Plugin {
   declare settings: PluginSettings;
   /** Conflict copies made since the user last cleared the list. */
   conflicts: ConflictEntry[] = [];
-  readonly transport: HttpTransport = requestUrlTransport(requestUrl);
+  readonly transport: AbandonableTransport = requestUrlTransport(requestUrl);
   private statusEl!: HTMLElement;
   private view: StatusView | null = null;
   private current: OpenSession | null = null;
@@ -782,6 +782,7 @@ export default class R2SyncPlugin extends Plugin {
       onChange: () => this.refreshStatus(),
       onEvent: (event) => this.onSyncEvent(event),
       onError: (error) => console.warn("r2os: sync failed", error),
+      abandonRequests: () => this.transport.abandonPending(),
     });
     const history = new VersionHistory({ vaultId: s.vaultId, keys, api });
     this.current = { session, index, keys, history, vault, meter };

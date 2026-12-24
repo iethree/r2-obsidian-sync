@@ -28,6 +28,14 @@ export interface SyncSessionOptions {
   onEvent?: (event: SyncEvent) => void;
   /** Called with each failure, after it is recorded as the problem. */
   onError?: (error: unknown, problem: Problem) => void;
+  /**
+   * Gives up on every pending HTTP request, so it fails with a network error.
+   * Called when the app returns to the foreground after `hidden`: a request
+   * that was in flight while the app was in the background may never finish
+   * (the OS can drop its connection), and would block the engine until its
+   * timeout.
+   */
+  abandonRequests?: () => void;
 }
 
 export class SyncSession {
@@ -36,6 +44,8 @@ export class SyncSession {
   private problemValue: Problem | null = null;
   private pulling: Promise<void> | null = null;
   private stopped = false;
+  /** `hidden` was called and `visible` has not been since. */
+  private backgrounded = false;
   private readonly unsubscribe: () => void;
 
   constructor(private readonly o: SyncSessionOptions) {
@@ -115,6 +125,7 @@ export class SyncSession {
    * saved in the index), and `visible` or the next start pushes them.
    */
   hidden(): Promise<void> {
+    this.backgrounded = true;
     return this.flush();
   }
 
@@ -123,8 +134,22 @@ export class SyncSession {
    * sync on resume). Reconnects the socket, pulls, then pushes whatever is
    * still pending, such as a background flush the OS cut short. Without that
    * push, those changes would wait for the engine's retry timer.
+   *
+   * After `hidden`, requests still pending are abandoned first: they were in
+   * flight while the app was in the background, so they may be hung. The
+   * engine work waiting on them fails as offline, and the pull and push here
+   * run again at once.
    */
   async visible(): Promise<void> {
+    if (this.backgrounded) {
+      this.backgrounded = false;
+      if (this.o.abandonRequests) {
+        // A pull already running may be waiting on an abandoned request, so
+        // queue a new one instead of joining it.
+        this.pulling = null;
+        this.o.abandonRequests();
+      }
+    }
     this.o.socket?.wake();
     await this.pull();
     if (!this.stopped && this.pending > 0) await this.flush();
