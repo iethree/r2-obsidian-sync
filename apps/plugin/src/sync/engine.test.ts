@@ -48,6 +48,11 @@ function device(
   });
 }
 
+const enc = (text: string) => new TextEncoder().encode(text);
+
+/** A text file with a line per number, for merges. */
+const LINES = "one\ntwo\nthree\nfour\nfive\nsix\n";
+
 function commitsOnServer() {
   return server.commits(vaultId).map((c) => decodeCommit(keys, vaultId, c));
 }
@@ -382,7 +387,7 @@ describe("conflicts", () => {
     expect(server.commits(vaultId)).toHaveLength(2);
   });
 
-  test("a remote rename of a locally edited file keeps both", async () => {
+  test("a remote rename of a locally edited file takes the edit along", async () => {
     const a = await device("device-A0000");
     const b = await device("device-B0000");
     await a.write("old.md", "base");
@@ -394,11 +399,12 @@ describe("conflicts", () => {
     await b.write("old.md", "edited");
     await b.sync();
     await a.sync();
-    expect(b.vault.snapshot()).toEqual({
-      "new.md": "base",
-      "old.md": "edited",
-    });
+    expect(b.vault.snapshot()).toEqual({ "new.md": "edited" });
     expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+    expect(b.conflicts()).toEqual([]);
+    expect(commitsOnServer()[2]!.changes).toEqual([
+      expect.objectContaining({ op: "put", path: "new.md" }),
+    ]);
   });
 
   test("a resolver can merge instead of copying", async () => {
@@ -429,6 +435,257 @@ describe("conflicts", () => {
     expect(b.vault.snapshot()).toEqual({ "n.md": "A+B" });
     await a.sync();
     expect(a.vault.snapshot()).toEqual({ "n.md": "A+B" });
+  });
+
+  test("edits to different lines of a text file merge cleanly", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("note.md", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.write("note.md", LINES.replace("one", "ONE"));
+    await a.sync();
+    await b.write("note.md", LINES.replace("five", "FIVE"));
+    await b.sync();
+
+    const merged = LINES.replace("one", "ONE").replace("five", "FIVE");
+    expect(b.vault.snapshot()).toEqual({ "note.md": merged });
+    expect(b.conflicts()).toEqual([
+      {
+        type: "conflict",
+        kind: "merged",
+        path: "note.md",
+        deviceId: "device-A0000",
+      },
+    ]);
+    // The merge goes up as a normal edit on top of A's version.
+    expect(commitsOnServer()[2]!.changes).toEqual([
+      expect.objectContaining({
+        op: "put",
+        path: "note.md",
+        prevSha256: sha256Hex(enc(LINES.replace("one", "ONE"))),
+        sha256: sha256Hex(enc(merged)),
+      }),
+    ]);
+    await a.sync();
+    expect(a.vault.snapshot()).toEqual({ "note.md": merged });
+    expect(a.conflicts()).toEqual([]);
+    expect(b.engine.pendingPaths).toEqual([]);
+  });
+
+  test("a push that loses a race merges during the rebase", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("list.txt", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.write("list.txt", LINES.replace("two", "TWO"));
+    await a.sync();
+    await b.write("list.txt", LINES.replace("six", "SIX"));
+    await b.settle();
+    await b.engine.flush(); // pushes first, gets a 409, pulls, merges, retries
+
+    const merged = LINES.replace("two", "TWO").replace("six", "SIX");
+    expect(b.vault.text("list.txt")).toBe(merged);
+    expect(b.conflicts()).toEqual([
+      expect.objectContaining({ kind: "merged", path: "list.txt" }),
+    ]);
+    expect(server.head(vaultId)).toBe(3);
+    await a.sync();
+    expect(a.vault.text("list.txt")).toBe(merged);
+  });
+
+  test("a binary file gets a conflict copy even when a merge would work", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("data.bin", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.write("data.bin", LINES.replace("one", "ONE"));
+    await a.sync();
+    await b.write("data.bin", LINES.replace("five", "FIVE"));
+    await b.sync();
+
+    const [event] = b.conflicts();
+    expect(event).toMatchObject({ kind: "both-modified", path: "data.bin" });
+    const copyPath = (event as { copyPath: string }).copyPath;
+    expect(copyPath).toMatch(
+      /^data \(conflict device-A0000 \d{4}-\d\d-\d\d \d\d\.\d\d\)\.bin$/,
+    );
+    expect(b.vault.snapshot()).toEqual({
+      "data.bin": LINES.replace("five", "FIVE"),
+      [copyPath]: LINES.replace("one", "ONE"),
+    });
+    await a.sync();
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+  });
+
+  test("a canvas merges like any text file", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    const node = (id: string, x: number) =>
+      `\t\t{"id":"${id}","type":"text","text":"${id}","x":${x},"y":0}`;
+    const canvas = (...nodes: string[]) =>
+      `{\n\t"nodes":[\n${nodes.join(",\n")}\n\t],\n\t"edges":[]\n}\n`;
+    await a.write(
+      "board.canvas",
+      canvas(node("n1", 0), node("n2", 0), node("n3", 0)),
+    );
+    await a.sync();
+    await b.sync();
+
+    await a.write(
+      "board.canvas",
+      canvas(node("n1", 50), node("n2", 0), node("n3", 0)),
+    );
+    await a.sync();
+    await b.write(
+      "board.canvas",
+      canvas(node("n1", 0), node("n2", 0), node("n3", 90)),
+    );
+    await b.sync();
+    expect(b.vault.text("board.canvas")).toBe(
+      canvas(node("n1", 50), node("n2", 0), node("n3", 90)),
+    );
+    expect(b.conflicts()).toEqual([
+      expect.objectContaining({ kind: "merged", path: "board.canvas" }),
+    ]);
+  });
+
+  test("a file new on both sides gets a conflict copy", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("new.md", "from A\n");
+    await a.sync();
+    await b.write("new.md", "from B\n");
+    await b.sync();
+    expect(b.conflicts()).toEqual([
+      expect.objectContaining({ kind: "both-modified", path: "new.md" }),
+    ]);
+    expect(Object.values(b.vault.snapshot()).sort()).toEqual([
+      "from A\n",
+      "from B\n",
+    ]);
+  });
+
+  test("a remote rename and edit merge with a local edit at the new path", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("old.md", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.vault.rename("old.md", "dir/new.md");
+    await a.write("dir/new.md", LINES.replace("one", "ONE"));
+    await a.sync();
+    await b.write("old.md", LINES.replace("six", "SIX"));
+    await b.sync();
+    await a.sync();
+
+    const merged = LINES.replace("one", "ONE").replace("six", "SIX");
+    expect(b.vault.snapshot()).toEqual({ "dir/new.md": merged });
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+    expect(b.conflicts()).toEqual([
+      expect.objectContaining({ kind: "merged", path: "dir/new.md" }),
+    ]);
+  });
+
+  test("a remote edit follows a local rename not yet pushed", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("old.md", "base");
+    await a.sync();
+    await b.sync();
+
+    await a.write("old.md", "a's edit");
+    await a.sync();
+    await b.vault.rename("old.md", "new.md");
+    await b.sync();
+    await a.sync();
+
+    expect(b.vault.snapshot()).toEqual({ "new.md": "a's edit" });
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+    expect(b.conflicts()).toEqual([]);
+    // B's commit is still a rename, of A's version.
+    expect(commitsOnServer()[2]!.changes).toEqual([
+      expect.objectContaining({
+        op: "rename",
+        from: "old.md",
+        to: "new.md",
+        prevSha256: sha256Hex(enc("a's edit")),
+      }),
+    ]);
+  });
+
+  test("a local rename and edit merge with a remote edit", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("old.md", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.write("old.md", LINES.replace("one", "ONE"));
+    await a.sync();
+    await b.vault.rename("old.md", "new.md");
+    await b.write("new.md", LINES.replace("six", "SIX"));
+    await b.sync();
+    await a.sync();
+
+    const merged = LINES.replace("one", "ONE").replace("six", "SIX");
+    expect(b.vault.snapshot()).toEqual({ "new.md": merged });
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+    expect(b.conflicts()).toEqual([
+      expect.objectContaining({ kind: "merged", path: "new.md" }),
+    ]);
+    expect(commitsOnServer()[2]!.changes.map((c) => c.op)).toEqual([
+      "rename",
+      "put",
+    ]);
+  });
+
+  test("a local rename and edit that clash with a remote edit keep both", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("old.md", "base");
+    await a.sync();
+    await b.sync();
+
+    await a.write("old.md", "a's edit");
+    await a.sync();
+    await b.vault.rename("old.md", "new.md");
+    await b.write("new.md", "b's edit");
+    await b.sync();
+    await a.sync();
+
+    const [event] = b.conflicts();
+    expect(event).toMatchObject({ kind: "both-modified", path: "new.md" });
+    const copyPath = (event as { copyPath: string }).copyPath;
+    expect(copyPath).toStartWith("new (conflict device-A0000 ");
+    expect(b.vault.snapshot()).toEqual({
+      "new.md": "b's edit",
+      [copyPath]: "a's edit",
+    });
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+  });
+
+  test("a remote rename of a locally deleted file restores it at the new path", async () => {
+    const a = await device("device-A0000");
+    const b = await device("device-B0000");
+    await a.write("old.md", "base");
+    await a.sync();
+    await b.sync();
+
+    await a.vault.rename("old.md", "new.md");
+    await a.write("new.md", "renamed and edited");
+    await a.sync();
+    await b.vault.delete("old.md");
+    await b.sync();
+    await a.sync();
+    expect(b.vault.snapshot()).toEqual({ "new.md": "renamed and edited" });
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
   });
 });
 

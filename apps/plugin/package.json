@@ -10,7 +10,8 @@
   "dependencies": {
     "@noble/hashes": "^2.5.1",
     "@r2os/crypto": "workspace:*",
-    "@r2os/protocol": "workspace:*"
+    "@r2os/protocol": "workspace:*",
+    "node-diff3": "^4.0.0"
   },
   "devDependencies": {
     "fake-indexeddb": "^6.2.9"

@@ -1,6 +1,6 @@
-// Conflict handling (plan §4.3). This card ships the naive policy: keep the
-// local version and write the remote one as a conflict copy. The three-way
-// merge for text files plugs in as another `ConflictResolver`.
+// Conflict handling (plan §4.3): the `ConflictResolver` interface, the
+// keep-both policy and conflict copy names. The engine's default resolver,
+// the three-way merge for text files, is in merge.ts.
 
 /** A remote version of the file, downloadable on demand. */
 export interface ConflictVersion {

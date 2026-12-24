@@ -1,7 +1,7 @@
 # Sync engine
 
 The sync engine from [docs/technical-plan.md](../../../../docs/technical-plan.md)
-§4.1, §4.2, §6.2 and §6.3. It has no dependency on Obsidian, Node or Bun
+§4.1 to §4.3, §6.2 and §6.3. It has no dependency on Obsidian, Node or Bun
 (`portable.test.ts` enforces this), so tests run it against an in-memory vault
 and a fake server.
 
@@ -16,7 +16,8 @@ and a fake server.
 | `index-store.ts` | `IndexedDbIndexStore` (the plugin) and `MemoryIndexStore` (tests)                    |
 | `queue.ts`       | `ChangeQueue`: the debounce (2 s quiet, 30 s max wait)                               |
 | `codec.ts`       | Sealing and opening commits and checkpoints; SHA-256                                 |
-| `conflict.ts`    | `ConflictResolver`, the keep-both default, conflict copy names                       |
+| `conflict.ts`    | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
+| `merge.ts`       | `mergeResolver`: the default, a three-way merge for text files                       |
 | `testing/`       | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
 
 ## Wiring it up
@@ -76,20 +77,35 @@ commits, or serve a checkpoint as another seq.
 
 ## Conflicts
 
-The rules apply when a remote change meets a file with a local change not yet
-pushed:
+Plan §4.3. The rules apply when a remote change meets a file with a local
+change not yet pushed. A local change is a current hash that differs from
+`syncedSha256`, so this also covers the plan's `prevSha256` test: the engine
+applies every commit in order, so a remote `prevSha256` always equals the
+local `syncedSha256`, and the question is whether the local file moved on.
 
 - **Remote put, local edit, different content:** the `ConflictResolver`
-  decides. The default (`keepBothResolver`) keeps the local file and writes the
-  remote version as `name (conflict <device> <yyyy-mm-dd hh.mm>).ext`. Both are
-  then pushed. A resolver may instead return `{kind: "merged", data}`. The
-  merged file replaces the local one and is pushed as an edit on top of the
-  remote version. The three-way merge card plugs in here: `ConflictInput` gives
-  the local bytes, the remote version and the base version, each loadable.
-- **Remote put, local delete:** the modify wins and the file comes back.
+  decides. The default, `mergeResolver` (`merge.ts`), does a line-based
+  three-way merge with `node-diff3` for `.md`, `.canvas`, `.txt` and `.json`
+  files. The base is the version this device last synced, downloaded from
+  the server. A clean merge replaces the local file, is pushed as a normal
+  edit on top of the remote version, and emits a `conflict` event with kind
+  `merged`. Edits to the same or adjacent lines, a file of another type, a
+  file over 2 MiB, invalid UTF-8, a missing base (new on both sides, or its
+  chunks are gone) or a merged JSON file that no longer parses all give a
+  conflict copy instead: the local file stays, and the remote version is
+  written as `name (conflict <device> <yyyy-mm-dd hh.mm>).ext`. Both are then
+  pushed, and a `conflict` event with kind `both-modified` and the
+  `copyPath` tells the UI. `keepBothResolver` always copies.
+- **Remote put, local delete:** the modify wins and the file comes back
+  (`delete-vs-modify`, `kept: "remote"`).
 - **Remote delete, local edit:** the edit wins and is uploaded again as a new
-  file.
-- **Remote rename, local edit of the old path:** the local file stays at the
-  old path, and the synced version appears at the new path.
+  file (`delete-vs-modify`, `kept: "local"`).
+- **Remote rename, local edit of the old path:** if the new path is free, the
+  local file moves there with its edit, which is then pushed as a put. A
+  later remote edit of the new path meets it in the resolver as above.
+- **Remote put, local rename not yet pushed:** the remote edit follows the
+  file to its new name. An unedited file takes the remote content; an edited
+  one goes to the resolver, with its conflict copy next to the new name. The
+  rename is then pushed as a rename of the remote version.
 - **Same content on both sides:** no conflict; the index adopts the remote
   version.

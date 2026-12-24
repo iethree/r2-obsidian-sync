@@ -47,10 +47,10 @@ export class MemoryVault implements VaultAdapter {
     data: Uint8Array,
     options: { mtime?: number } = {},
   ): Promise<void> {
-    this.files.set(path, {
-      data: data.slice(),
-      mtime: options.mtime ?? this.nextMtime(),
-    });
+    const mtime = options.mtime ?? this.nextMtime();
+    // A later user edit must still get a later mtime than this write.
+    this.lastMtime = Math.max(this.lastMtime, mtime);
+    this.files.set(path, { data: data.slice(), mtime });
     this.emit({ type: "change", path });
   }
 

@@ -9,5 +9,6 @@ export * from "./engine.ts";
 export * from "./errors.ts";
 export * from "./http-api.ts";
 export * from "./index-store.ts";
+export * from "./merge.ts";
 export * from "./queue.ts";
 export * from "./types.ts";

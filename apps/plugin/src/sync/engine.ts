@@ -31,7 +31,6 @@ import {
   type ConflictResolver,
   type ConflictVersion,
   conflictCopyPath,
-  keepBothResolver,
 } from "./conflict.ts";
 import {
   IntegrityError,
@@ -39,6 +38,7 @@ import {
   RollbackError,
   SyncError,
 } from "./errors.ts";
+import { mergeResolver } from "./merge.ts";
 import {
   type ChangeBatch,
   ChangeQueue,
@@ -72,7 +72,10 @@ export interface SyncEngineOptions {
   padme?: boolean;
   /** Paths the engine neither pushes nor applies (plan §6.4). */
   isExcluded?: (path: string) => boolean;
-  /** How to settle a remote edit against a local one. Default: keep both. */
+  /**
+   * How to settle a remote edit against a local one. Default: a three-way
+   * merge for text files, a conflict copy for the rest (`mergeResolver`).
+   */
   conflictResolver?: ConflictResolver;
   clock?: Clock;
   /** Push attempts (each after a 409 and a pull) before giving up. Default 5. */
@@ -88,6 +91,10 @@ export interface SyncEngineOptions {
 export type SyncEvent =
   | { type: "pulled"; seq: number; commits: number }
   | { type: "pushed"; seq: number; changes: number }
+  /**
+   * Both sides edited `path` and the edits could not be merged. The local
+   * file stays at `path`; `deviceId`'s version was written to `copyPath`.
+   */
   | {
       type: "conflict";
       kind: "both-modified";
@@ -95,6 +102,7 @@ export type SyncEvent =
       copyPath: string;
       deviceId: string;
     }
+  /** Both sides edited `path`, and the edits were merged into one file. */
   | { type: "conflict"; kind: "merged"; path: string; deviceId: string }
   | {
       type: "conflict";
@@ -164,7 +172,7 @@ export class SyncEngine {
       concurrency: options.concurrency ?? 3,
       padme: options.padme ?? false,
       isExcluded: options.isExcluded ?? (() => false),
-      resolver: options.conflictResolver ?? keepBothResolver,
+      resolver: options.conflictResolver ?? mergeResolver(),
       clock: options.clock ?? systemClock,
       maxPushAttempts: options.maxPushAttempts ?? 5,
       retryDelayMs: options.retryDelayMs ?? 30_000,
@@ -567,8 +575,8 @@ export class SyncEngine {
   /**
    * A remote put. The file has a local change when its hash differs from the
    * synced one. Without one, the remote version simply replaces it. With
-   * one, a local delete loses to the remote modify, and a local edit goes to
-   * the conflict resolver.
+   * one, a local delete loses to the remote modify, a local rename takes the
+   * remote edit along, and a local edit goes to the conflict resolver.
    */
   private async applyPut(
     path: string,
@@ -580,6 +588,13 @@ export class SyncEngine {
     const base = this.syncedOf(this.files.get(path));
     if (local && local.sha256 === v.sha256) {
       this.setRecord(path, local, v);
+      return;
+    }
+    if (
+      !local &&
+      base &&
+      (await this.applyPutToRenamed(path, v, base, origin))
+    ) {
       return;
     }
     const changed = (local?.sha256 ?? null) !== (base?.sha256 ?? null);
@@ -601,7 +616,23 @@ export class SyncEngine {
       this.setRecord(path, written, v);
       return;
     }
+    await this.resolveConflict(path, local, v, base, origin, v);
+  }
 
+  /**
+   * Both sides changed the file at `path`: the local file is `local`, the
+   * remote version `v`, and both started from `base`. The resolver merges
+   * them, or the remote version is written as a conflict copy. `synced` is
+   * what the index records as the server's version of `path` afterwards.
+   */
+  private async resolveConflict(
+    path: string,
+    local: LocalFile,
+    v: SyncedVersion,
+    base: SyncedVersion | null,
+    origin: Origin,
+    synced: SyncedVersion | null,
+  ): Promise<void> {
     const resolution = await this.o.resolver.resolve({
       path,
       local: await this.localBytes(path, local),
@@ -610,8 +641,8 @@ export class SyncEngine {
     });
     if (resolution.kind === "merged") {
       const written = await this.writeFile(path, resolution.data);
-      this.setRecord(path, written, v);
-      if (written.sha256 !== v.sha256) this.queue.add(path);
+      this.setRecord(path, written, synced);
+      if (written.sha256 !== synced?.sha256) this.queue.add(path);
       this.emit({
         type: "conflict",
         kind: "merged",
@@ -627,8 +658,8 @@ export class SyncEngine {
       v.mtime,
     );
     this.setRecord(copyPath, copy, null);
-    // Keep the local file, now as an edit on top of the remote version.
-    this.setRecord(path, local, v);
+    // Keep the local file, now as an edit on top of `synced`.
+    this.setRecord(path, local, synced);
     this.queue.add(path);
     this.queue.add(copyPath);
     this.emit({
@@ -638,6 +669,39 @@ export class SyncEngine {
       copyPath,
       deviceId: origin.deviceId,
     });
+  }
+
+  /**
+   * A remote put for `path`, which this device renamed and has not pushed
+   * yet. The remote edit follows the file to its new name: it replaces the
+   * file there if the content is unchanged, or meets the local edit in the
+   * conflict resolver. Returns false if `path` has no pending rename.
+   */
+  private async applyPutToRenamed(
+    path: string,
+    v: SyncedVersion,
+    base: SyncedVersion,
+    origin: Origin,
+  ): Promise<boolean> {
+    const to = composeRenames(this.pending().renames).find(
+      (r) => r.from === path,
+    )?.to;
+    if (!to || this.o.isExcluded(to) || this.syncedOf(this.files.get(to))) {
+      return false;
+    }
+    const target = await this.readLocal(to, true);
+    if (!target) return false;
+    // `path` keeps the server's version, so the pending rename is pushed as
+    // a rename of it, and any difference at `to` as a put after it.
+    this.setRecord(path, null, v);
+    if (target.sha256 === v.sha256) return true;
+    if (target.sha256 === base.sha256) {
+      const written = await this.writeFile(to, await this.download(v), v.mtime);
+      this.setRecord(to, written, null);
+      return true;
+    }
+    await this.resolveConflict(to, target, v, base, origin, null);
+    return true;
   }
 
   /** A remote delete. A local edit wins and is uploaded again as a new file. */
@@ -668,9 +732,10 @@ export class SyncEngine {
   }
 
   /**
-   * A remote rename. If `from` is unchanged locally and `to` is free, it is a
-   * local rename. Otherwise it becomes a delete of `from` and a put of its
-   * synced version at `to`, each with the usual conflict rules.
+   * A remote rename. If `to` is free, it is a local rename, and a local edit
+   * of `from` moves along as an edit of `to`. Otherwise it becomes a delete
+   * of `from` and a put of its synced version at `to`, each with the usual
+   * conflict rules.
    */
   private async applyRename(
     from: string,
@@ -685,12 +750,7 @@ export class SyncEngine {
     if (!this.o.isExcluded(from) && !this.o.isExcluded(to)) {
       const local = await this.readLocal(from, true);
       const target = await this.o.vault.stat(to);
-      if (
-        local &&
-        local.sha256 === synced.sha256 &&
-        !target &&
-        !this.syncedOf(this.files.get(to))
-      ) {
+      if (local && !target && !this.syncedOf(this.files.get(to))) {
         await this.renameFile(from, to);
         const st = await this.o.vault.stat(to);
         this.removeRecord(from);
@@ -699,6 +759,7 @@ export class SyncEngine {
           { ...local, mtime: st?.mtime ?? local.mtime },
           moved,
         );
+        if (local.sha256 !== synced.sha256) this.queue.add(to);
         return;
       }
     }
