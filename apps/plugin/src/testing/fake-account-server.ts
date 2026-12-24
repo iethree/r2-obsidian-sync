@@ -15,7 +15,7 @@ import {
   RotateKeyringRequest,
   routes,
   VaultRecord,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import type { HttpRequest, HttpResponse } from "../sync/http-api.ts";
 
 export const FAKE_SERVER_URL = "https://sync.example.test";

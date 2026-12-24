@@ -1,13 +1,13 @@
-.r2os-error {
+.privatesync-error {
   color: var(--text-error);
   margin-bottom: var(--size-4-2);
 }
 
-.r2os-error:empty {
+.privatesync-error:empty {
   display: none;
 }
 
-.r2os-recovery-key {
+.privatesync-recovery-key {
   font-family: var(--font-monospace);
   font-size: var(--font-ui-medium);
   white-space: pre-wrap;
@@ -20,82 +20,82 @@
 
 /* File history modal (src/ui/history-modal.ts) */
 
-.r2os-history-modal {
+.privatesync-history-modal {
   width: min(960px, 95vw);
 }
 
-.r2os-history {
+.privatesync-history {
   display: flex;
   gap: var(--size-4-4);
   height: min(70vh, 640px);
 }
 
-.r2os-history-list {
+.privatesync-history-list {
   flex: 0 0 260px;
   overflow-y: auto;
   border-right: 1px solid var(--background-modifier-border);
   padding-right: var(--size-4-2);
 }
 
-.r2os-history-item {
+.privatesync-history-item {
   padding: var(--size-4-2);
   border-radius: var(--radius-s);
   cursor: pointer;
 }
 
-.r2os-history-item:hover {
+.privatesync-history-item:hover {
   background: var(--background-modifier-hover);
 }
 
-.r2os-history-item.is-selected {
+.privatesync-history-item.is-selected {
   background: var(--background-modifier-active-hover);
 }
 
-.r2os-history-time {
+.privatesync-history-time {
   font-size: var(--font-ui-small);
   font-weight: var(--font-semibold);
 }
 
-.r2os-history-meta,
-.r2os-history-empty,
-.r2os-history-caption,
-.r2os-suggestion-note {
+.privatesync-history-meta,
+.privatesync-history-empty,
+.privatesync-history-caption,
+.privatesync-suggestion-note {
   display: block;
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
 }
 
-.r2os-history-detail {
+.privatesync-history-detail {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
 }
 
-.r2os-history-bar {
+.privatesync-history-bar {
   display: flex;
   gap: var(--size-4-2);
   align-items: center;
   margin-bottom: var(--size-4-2);
 }
 
-.r2os-history-bar button.is-active {
+.privatesync-history-bar button.is-active {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
 }
 
-.r2os-history-spacer {
+.privatesync-history-spacer {
   flex: 1;
 }
 
-.r2os-history-view {
+.privatesync-history-view {
   flex: 1 1 auto;
   overflow: auto;
   user-select: text;
 }
 
-.r2os-history-text,
-.r2os-history-diff {
+.privatesync-history-text,
+.privatesync-history-diff {
   margin: 0;
   font-family: var(--font-monospace);
   font-size: var(--font-ui-small);
@@ -103,27 +103,27 @@
   word-break: break-word;
 }
 
-.r2os-diff-added {
+.privatesync-diff-added {
   background: rgba(var(--color-green-rgb), 0.15);
 }
 
-.r2os-diff-removed {
+.privatesync-diff-removed {
   background: rgba(var(--color-red-rgb), 0.15);
 }
 
-.r2os-diff-skipped {
+.privatesync-diff-skipped {
   color: var(--text-faint);
   font-style: italic;
 }
 
 /* Phones: list above the detail. */
 @media (max-width: 600px) {
-  .r2os-history {
+  .privatesync-history {
     flex-direction: column;
     height: auto;
   }
 
-  .r2os-history-list {
+  .privatesync-history-list {
     flex: 0 0 auto;
     max-height: 35vh;
     border-right: none;
@@ -131,18 +131,18 @@
     padding: 0 0 var(--size-4-2) 0;
   }
 
-  .r2os-history-view {
+  .privatesync-history-view {
     max-height: 45vh;
   }
 }
 
-.r2os-warning .setting-item-name {
+.privatesync-warning .setting-item-name {
   color: var(--text-warning);
 }
 
 /* Crypto benchmark modal (src/ui/benchmark-modal.ts) */
 
-.r2os-benchmark {
+.privatesync-benchmark {
   font-family: var(--font-monospace);
   font-size: var(--font-ui-smaller);
   white-space: pre-wrap;
@@ -157,12 +157,12 @@
 
 /* Recovery key unlock (src/ui/recovery-flow.ts) */
 
-.r2os-recovery-link {
+.privatesync-recovery-link {
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
 
-.r2os-recovery-input {
+.privatesync-recovery-input {
   width: 100%;
   font-family: var(--font-monospace);
 }

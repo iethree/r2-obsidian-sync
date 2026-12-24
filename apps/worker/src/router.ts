@@ -3,7 +3,7 @@
 // the request, runs the bearer-token check for device routes and turns thrown
 // `HttpError`s into error responses.
 
-import { WS_TOKEN_PROTOCOL_PREFIX } from "@r2os/protocol";
+import { WS_TOKEN_PROTOCOL_PREFIX } from "@privatesync/protocol";
 import type { AccountApi } from "./account.ts";
 import type { BlobStore } from "./blobs.ts";
 import { errorResponse, HttpError } from "./http.ts";

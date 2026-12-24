@@ -8,7 +8,7 @@
 
 import { Setting } from "obsidian";
 import { checkNewPassphrase, MIN_PASSPHRASE_LENGTH } from "../account.ts";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import {
   type RecoveryUnlock,
   resetPassphrase,
@@ -17,7 +17,7 @@ import {
 import { describeProblem } from "../status.ts";
 
 export interface RecoveryFlowHost {
-  plugin: R2SyncPlugin;
+  plugin: PrivateSyncPlugin;
   /** Clears the modal and shows `intro`; returns where to render and the error line. */
   page(intro: string): { el: HTMLElement; error: HTMLElement };
   /** Back to the passphrase. */
@@ -55,7 +55,7 @@ export class RecoveryFlow {
       t.inputEl.rows = 3;
       t.inputEl.spellcheck = false;
       t.inputEl.autocapitalize = "characters";
-      t.inputEl.addClass("r2os-recovery-input");
+      t.inputEl.addClass("privatesync-recovery-input");
       t.onChange((v) => (typed = v));
       t.inputEl.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" && button) {
@@ -159,7 +159,7 @@ export class RecoveryFlow {
 export function recoveryLink(el: HTMLElement, onClick: () => void): void {
   const p = el.createEl("p", {
     text: "Forgot your passphrase? ",
-    cls: "r2os-recovery-link",
+    cls: "privatesync-recovery-link",
   });
   p.createEl("a", {
     text: "Use recovery key instead",

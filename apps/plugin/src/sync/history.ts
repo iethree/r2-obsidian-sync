@@ -8,8 +8,8 @@
 // server. It replays the log once, then fetches only the commits after the
 // last one it saw.
 
-import type { VaultSubkeys } from "@r2os/crypto";
-import type { CheckpointInfo, Commit } from "@r2os/protocol";
+import type { VaultSubkeys } from "@privatesync/crypto";
+import type { CheckpointInfo, Commit } from "@privatesync/protocol";
 import { type ApiClient, ApiError, type GcApiClient } from "./api.ts";
 import { downloadChunks } from "./assemble.ts";
 import { decodeCheckpoint, decodeCommit, sha256Hex } from "./codec.ts";

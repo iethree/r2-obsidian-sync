@@ -1,4 +1,4 @@
-## R2 Obsidian Sync
+## PrivateSync
 
 This is a personal obsidian sync project that syncs vaults to a cloudflare R2 bucket. Everything must be end-to-end encrypted using post-quantum cryptography.
 

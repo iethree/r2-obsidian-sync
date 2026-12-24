@@ -6,7 +6,7 @@ import {
   parseRecoveryKey,
   unwrapMasterKeyWithPassphrase,
   unwrapMasterKeyWithRecoveryKey,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   AccountClient,
   createAccount,

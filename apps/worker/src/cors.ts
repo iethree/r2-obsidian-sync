@@ -1,7 +1,7 @@
 // CORS for the origins Obsidian's web views use (§5.2). Obsidian's
 // `requestUrl` is not subject to CORS, but `fetch` and the WebSocket are.
 
-import { ADMIN_SECRET_HEADER } from "@r2os/protocol";
+import { ADMIN_SECRET_HEADER } from "@privatesync/protocol";
 import { errorResponse } from "./http.ts";
 
 /** Desktop (Electron), iOS (Capacitor) and Android (Capacitor). */

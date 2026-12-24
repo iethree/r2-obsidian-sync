@@ -2,7 +2,7 @@
 // checkpoint interval, retention policy, and a button that runs GC.
 
 import { Setting } from "obsidian";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import {
   CHECKPOINT_INTERVAL_LIMITS,
   RETENTION_DAYS_LIMITS,
@@ -10,7 +10,7 @@ import {
 import type { SettingsSection } from "../settings-tab.ts";
 import { GcModal } from "./gc-modal.ts";
 
-export function retentionSection(plugin: R2SyncPlugin): SettingsSection {
+export function retentionSection(plugin: PrivateSyncPlugin): SettingsSection {
   return {
     id: "retention",
     title: "History and cleanup",

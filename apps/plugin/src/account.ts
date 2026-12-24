@@ -20,7 +20,7 @@ import {
   wrapMasterKeyWithPassphrase,
   wrapMasterKeyWithRecoveryKey,
   wrapVaultKey,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -43,7 +43,7 @@ import {
   RotateKeyringResponse,
   routes,
   type VaultRecord,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { decodeKeyring, encodeKeyring } from "./keyring.ts";
 import { ApiError } from "./sync/api.ts";
 import type {
@@ -70,7 +70,7 @@ export function normalizeServerUrl(input: string): string {
     url = new URL(trimmed);
   } catch {
     throw new Error(
-      "Enter the server URL, for example https://sync.example.workers.dev",
+      "Enter the server URL, for example https://privatesync.infopanel.org",
     );
   }
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);

@@ -12,8 +12,10 @@ leave your devices.
 - A Cloudflare account. The Workers Free plan supports SQLite-backed Durable
   Objects. R2 must be turned on for the account (R2 in the dashboard). R2 asks
   for a payment method even when your usage stays inside the free tier.
-- A `workers.dev` subdomain for the account. The dashboard asks you to choose
-  one the first time you open Workers & Pages.
+- The zone `infopanel.org` in the same account. `wrangler.jsonc` serves the
+  Worker at the custom domain `privatesync.infopanel.org`, and Cloudflare can
+  only create a custom domain in a zone the account holds (see
+  [step 4](#4-the-worker-url) to use another domain).
 - [Bun](https://bun.com) and a clone of this repository.
 
 Wrangler is a dev dependency of `apps/worker`, so you do not install it
@@ -27,10 +29,10 @@ bunx wrangler login  # opens a browser to authorise Wrangler
 
 ## 1. Create the R2 bucket
 
-`wrangler.jsonc` binds the bucket `r2-obsidian-sync` as `BUCKET`. Create it:
+`wrangler.jsonc` binds the bucket `privatesync` as `BUCKET`. Create it:
 
 ```bash
-bunx wrangler r2 bucket create r2-obsidian-sync
+bunx wrangler r2 bucket create privatesync
 ```
 
 To use another bucket name, create that bucket and change `bucket_name` in
@@ -57,13 +59,18 @@ with the first deploy. Put it in a file outside the repository, deploy, then
 delete the file:
 
 ```bash
-printf 'ADMIN_SECRET=%s\n' '<your admin secret>' > ~/r2os-secrets.env
-bunx wrangler deploy --secrets-file ~/r2os-secrets.env
-rm ~/r2os-secrets.env
+printf 'ADMIN_SECRET=%s\n' '<your admin secret>' > ~/privatesync-secrets.env
+bunx wrangler deploy --secrets-file ~/privatesync-secrets.env
+rm ~/privatesync-secrets.env
 ```
 
 `bun run deploy` runs `wrangler deploy` with no options. Use it for later
 deploys: the secret stays set between deploys.
+
+The first deploy creates the Worker `privatesync`. It also attaches the custom
+domain `privatesync.infopanel.org`: Cloudflare adds the DNS record and the
+certificate, which can take a few minutes to become active. If the hostname
+already has a DNS record, the deploy fails; delete that record and deploy again.
 
 The first deploy also runs the Durable Object migration `v1`, which creates the
 SQLite-backed classes `AccountDO` and `VaultDO`. Do not edit or remove that
@@ -81,27 +88,28 @@ device keeps its own device token.
 To check the config without deploying, run `bunx wrangler deploy --dry-run`. It
 lists the bindings `ACCOUNT`, `VAULT` and `BUCKET`.
 
-## 4. Find the Worker URL
+## 4. The Worker URL
 
-`wrangler deploy` prints the URL when it finishes:
+The Worker answers at:
 
 ```text
-https://r2-obsidian-sync.<your-subdomain>.workers.dev
+https://privatesync.infopanel.org
 ```
 
-You can also find it in the dashboard, under Workers & Pages >
-`r2-obsidian-sync` > Settings > Domains & Routes. The plugin asks for this URL
-during setup.
+The plugin asks for this URL during setup. `wrangler.jsonc` sets
+`workers_dev` to `false`, so there is no `workers.dev` URL.
 
 To check that the Worker answers, send a request without a token. A `401`
 response with `missing bearer device token` means the Worker is running:
 
 ```bash
-curl -i https://r2-obsidian-sync.<your-subdomain>.workers.dev/v1/vaults
+curl -i https://privatesync.infopanel.org/v1/vaults
 ```
 
-To use your own domain, add a custom domain to the Worker in the dashboard. Then
-use that URL in the plugin instead.
+To use another domain, change `pattern` in the `routes` entry of
+`wrangler.jsonc` to a hostname in a zone of your account, and deploy again. To
+use the `workers.dev` URL instead, remove `routes` and set `workers_dev` to
+`true`; the URL is then `https://privatesync.<your-subdomain>.workers.dev`.
 
 ## Local development
 

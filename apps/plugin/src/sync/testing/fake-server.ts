@@ -22,7 +22,7 @@ import {
   Seq,
   type StoredCommit,
   VaultId,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { ApiError, type GcApiClient, type PushCommitResult } from "../api.ts";
 import type { HttpRequest, HttpResponse, HttpTransport } from "../http-api.ts";
 

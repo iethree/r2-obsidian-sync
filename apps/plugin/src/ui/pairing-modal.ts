@@ -12,7 +12,7 @@ import {
   type PairingOffer,
   poll,
 } from "../devices.ts";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import { describeProblem } from "../status.ts";
 
 export class PairingModal extends Modal {
@@ -20,7 +20,7 @@ export class PairingModal extends Modal {
 
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
     private readonly onPaired: () => void = () => {},
   ) {
     super(app);
@@ -41,7 +41,7 @@ export class PairingModal extends Modal {
     const el = this.contentEl;
     el.empty();
     const status = el.createEl("p", { text: "Getting a pairing code…" });
-    const error = el.createDiv({ cls: "r2os-error" });
+    const error = el.createDiv({ cls: "privatesync-error" });
     const mk = this.plugin.masterKey();
     if (!mk) {
       status.setText("Unlock sync on this device first.");
@@ -84,7 +84,7 @@ export class PairingModal extends Modal {
     status.setText(
       `On the new device: install this plugin, open its setup, enter the server URL ${this.plugin.settings.serverUrl}, choose "Pairing code" and type this code. It works once, for about 10 minutes.`,
     );
-    el.createEl("pre", { text: offer.code, cls: "r2os-recovery-key" });
+    el.createEl("pre", { text: offer.code, cls: "privatesync-recovery-key" });
     el.createEl("p", {
       text: "Waiting for the new device… Keep this window open.",
       cls: "setting-item-description",
@@ -100,7 +100,10 @@ export class PairingModal extends Modal {
     el.createEl("p", {
       text: `Paired device ${paired.deviceId}. It can now unlock without your passphrase. Check that it shows the same fingerprint:`,
     });
-    el.createEl("pre", { text: paired.fingerprint, cls: "r2os-recovery-key" });
+    el.createEl("pre", {
+      text: paired.fingerprint,
+      cls: "privatesync-recovery-key",
+    });
     el.createEl("p", {
       text: "If the fingerprints differ, revoke the device in Settings > Devices.",
       cls: "setting-item-description",

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { DeviceId, EnrollResponse } from "@r2os/protocol";
+import { DeviceId, EnrollResponse } from "@privatesync/protocol";
 import { AccountService, PAIRING_CODE_TTL_MS } from "./account.ts";
 import {
   deviceWrap,

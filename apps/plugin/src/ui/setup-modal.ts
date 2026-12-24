@@ -28,7 +28,7 @@ import {
   poll,
   receivePairedKey,
 } from "../devices.ts";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import { isEnrolled } from "../settings.ts";
 import { describeProblem } from "../status.ts";
 import { ApiError } from "../sync/api.ts";
@@ -42,7 +42,7 @@ export class SetupModal extends Modal {
 
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
   ) {
     super(app);
     this.recovery = new RecoveryFlow({
@@ -78,7 +78,7 @@ export class SetupModal extends Modal {
     const el = this.contentEl;
     el.empty();
     el.createEl("p", { text: intro });
-    const error = el.createDiv({ cls: "r2os-error" });
+    const error = el.createDiv({ cls: "privatesync-error" });
     return { el, error };
   }
 
@@ -117,7 +117,7 @@ export class SetupModal extends Modal {
       .setDesc("The URL of your Cloudflare Worker.")
       .addText((t) =>
         t
-          .setPlaceholder("https://sync.example.workers.dev")
+          .setPlaceholder("https://privatesync.infopanel.org")
           .setValue(url)
           .onChange((v) => (url = v)),
       );
@@ -202,7 +202,7 @@ export class SetupModal extends Modal {
     );
     el.createEl("pre", {
       text: enrolment.fingerprint,
-      cls: "r2os-recovery-key",
+      cls: "privatesync-recovery-key",
     });
     const passphraseButton = (s: Setting) =>
       s.addButton((b) =>
@@ -355,7 +355,7 @@ export class SetupModal extends Modal {
     const { el } = this.page(
       "Your recovery key. It unlocks your account if you forget the passphrase. Print it or store it somewhere safe and offline. It is shown only this once.",
     );
-    el.createEl("pre", { text: recoveryKey, cls: "r2os-recovery-key" });
+    el.createEl("pre", { text: recoveryKey, cls: "privatesync-recovery-key" });
     let saved = false;
     let next: HTMLButtonElement | null = null;
     new Setting(el).addButton((b) =>
@@ -403,7 +403,7 @@ export class SetupModal extends Modal {
     el.createEl("p", {
       text: "Step 3 of 3: choose the remote vault this Obsidian vault syncs with. If both already have files, they are merged; a file that differs on both sides keeps your version and gets a conflict copy of the other.",
     });
-    const err = el.createDiv({ cls: "r2os-error" });
+    const err = el.createDiv({ cls: "privatesync-error" });
     for (const v of vaults) {
       new Setting(el)
         .setName(v.name)

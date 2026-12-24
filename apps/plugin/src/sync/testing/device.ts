@@ -2,7 +2,7 @@
 // way the Obsidian plugin wires them, so the engine also sees events for its
 // own writes.
 
-import type { VaultSubkeys } from "@r2os/crypto";
+import type { VaultSubkeys } from "@privatesync/crypto";
 import type { ApiClient } from "../api.ts";
 import {
   SyncEngine,

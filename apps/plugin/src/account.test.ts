@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { DecryptionError, newKdfParams } from "@r2os/crypto";
+import { DecryptionError, newKdfParams } from "@privatesync/crypto";
 import {
   AccountClient,
   AccountExistsError,

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { deriveVaultSubkeys, generateVaultKey } from "@r2os/crypto";
+import { deriveVaultSubkeys, generateVaultKey } from "@privatesync/crypto";
 import { decodeCheckpoint, encodeCheckpoint } from "./codec.ts";
 import { conflictCopyPath } from "./conflict.ts";
 import { composeRenames } from "./engine.ts";
@@ -40,8 +40,8 @@ test("checkpoints are bound to their seq", () => {
 });
 
 test("a decrypted commit that is not valid JSON is a ProtocolError", async () => {
-  const { seal } = await import("@r2os/crypto");
-  const { bytesToBase64Url } = await import("@r2os/protocol");
+  const { seal } = await import("@privatesync/crypto");
+  const { bytesToBase64Url } = await import("@privatesync/protocol");
   const { decodeCommit } = await import("./codec.ts");
   const keys = deriveVaultSubkeys(generateVaultKey());
   const vaultId = "vault_0123456789";

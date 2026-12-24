@@ -12,7 +12,7 @@ bun run build   # in this folder: writes main.js
 The build runs `bun build --format=cjs --target=browser`, with `obsidian`,
 `electron` and `@codemirror/*` external. To install the plugin by hand, copy
 `manifest.json`, `main.js` and `styles.css` into
-`<vault>/.obsidian/plugins/r2os-sync/`. The `obsidian` npm package provides
+`<vault>/.obsidian/plugins/privatesync/`. The `obsidian` npm package provides
 types only; Obsidian supplies the module at runtime.
 
 `src/portable.test.ts` fails if the plugin, crypto or protocol sources, or
@@ -121,7 +121,7 @@ runtime only connect those modules to Obsidian.
   assembled in one buffer (`src/sync/assemble.ts`). `src/sync/large-file.test.ts`
   checks this with a 48 MiB file.
 - **Crypto benchmark** (`ui/benchmark-modal.ts`): the command "Run crypto
-  benchmark (debug)" runs `@r2os/crypto`'s `runBenchmark()` and shows which
+  benchmark (debug)" runs `@privatesync/crypto`'s `runBenchmark()` and shows which
   Argon2 backend unlocking uses. See
   [docs/mobile-testing.md](../../docs/mobile-testing.md).
 - **Remote changes**: renames are applied with `vault.rename`, not

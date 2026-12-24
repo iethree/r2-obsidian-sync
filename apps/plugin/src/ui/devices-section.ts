@@ -2,8 +2,8 @@
 // revoking one, and rotating the master key.
 
 import { Setting } from "obsidian";
-import type { DeviceInfo } from "@r2os/protocol";
-import type R2SyncPlugin from "../main.ts";
+import type { DeviceInfo } from "@privatesync/protocol";
+import type PrivateSyncPlugin from "../main.ts";
 import type { SettingsSection } from "../settings-tab.ts";
 import { isEnrolled } from "../settings.ts";
 import { describeProblem } from "../status.ts";
@@ -31,7 +31,7 @@ export function describeDevice(d: DeviceInfo): string {
   return `${added} ${via}. ${unlock}`;
 }
 
-export function devicesSection(plugin: R2SyncPlugin): SettingsSection {
+export function devicesSection(plugin: PrivateSyncPlugin): SettingsSection {
   return {
     id: "devices",
     title: "Devices",
@@ -60,7 +60,7 @@ export function devicesSection(plugin: R2SyncPlugin): SettingsSection {
               .setWarning()
               .onClick(() => rotate()),
           )
-          .settingEl.addClass("r2os-warning");
+          .settingEl.addClass("privatesync-warning");
       }
 
       new Setting(el)
@@ -125,7 +125,7 @@ export function devicesSection(plugin: R2SyncPlugin): SettingsSection {
                         })
                         .catch((e) =>
                           list.createDiv({
-                            cls: "r2os-error",
+                            cls: "privatesync-error",
                             text: `Could not revoke: ${describeProblem(e).message}`,
                           }),
                         ),
@@ -137,7 +137,7 @@ export function devicesSection(plugin: R2SyncPlugin): SettingsSection {
         .catch((e) => {
           list.empty();
           list.createDiv({
-            cls: "r2os-error",
+            cls: "privatesync-error",
             text: `Could not load devices: ${describeProblem(e).message}`,
           });
         });

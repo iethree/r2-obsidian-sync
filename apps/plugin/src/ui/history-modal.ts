@@ -11,7 +11,7 @@ import {
   Notice,
   TFile,
 } from "obsidian";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import { describeProblem } from "../status.ts";
 import { sha256Hex } from "../sync/codec.ts";
 import {
@@ -36,7 +36,7 @@ export interface HistoryDeps {
   deviceId: string;
 }
 
-export function registerHistoryCommands(plugin: R2SyncPlugin): void {
+export function registerHistoryCommands(plugin: PrivateSyncPlugin): void {
   const { app } = plugin;
   plugin.addCommand({
     id: "show-file-history",
@@ -109,7 +109,7 @@ export class FileHistoryModal extends Modal {
 
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
     private readonly path: string,
   ) {
     super(app);
@@ -117,12 +117,12 @@ export class FileHistoryModal extends Modal {
 
   override onOpen(): void {
     this.setTitle(`History of ${this.path}`);
-    this.modalEl.addClass("r2os-history-modal");
+    this.modalEl.addClass("privatesync-history-modal");
     const { contentEl } = this;
-    this.errorEl = contentEl.createDiv({ cls: "r2os-error" });
-    const body = contentEl.createDiv({ cls: "r2os-history" });
-    this.listEl = body.createDiv({ cls: "r2os-history-list" });
-    this.detailEl = body.createDiv({ cls: "r2os-history-detail" });
+    this.errorEl = contentEl.createDiv({ cls: "privatesync-error" });
+    const body = contentEl.createDiv({ cls: "privatesync-history" });
+    this.listEl = body.createDiv({ cls: "privatesync-history-list" });
+    this.detailEl = body.createDiv({ cls: "privatesync-history-detail" });
     void this.load();
   }
 
@@ -172,17 +172,20 @@ export class FileHistoryModal extends Modal {
     listEl.empty();
     if (this.versions.length === 0) {
       listEl.createEl("p", {
-        cls: "r2os-history-empty",
+        cls: "privatesync-history-empty",
         text: "No synced versions of this file yet.",
       });
       return;
     }
     const start = deps.history.startSeq;
     for (const v of this.versions) {
-      const row = listEl.createDiv({ cls: "r2os-history-item" });
+      const row = listEl.createDiv({ cls: "privatesync-history-item" });
       row.toggleClass("is-selected", v === this.selected);
       row.setAttribute("tabindex", "0");
-      row.createDiv({ cls: "r2os-history-time", text: formatTime(v.ts) });
+      row.createDiv({
+        cls: "privatesync-history-time",
+        text: formatTime(v.ts),
+      });
       const device =
         v.deviceId === null
           ? "checkpoint"
@@ -193,7 +196,10 @@ export class FileHistoryModal extends Modal {
       if (v.kind === "rename") notes.push(`renamed from ${v.renamedFrom}`);
       else if (v.path !== this.path) notes.push(`as ${v.path}`);
       if (v.sha256 === this.currentSha) notes.push("current");
-      row.createDiv({ cls: "r2os-history-meta", text: notes.join(" · ") });
+      row.createDiv({
+        cls: "privatesync-history-meta",
+        text: notes.join(" · "),
+      });
       row.addEventListener("click", () => void this.select(v));
       row.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" || ev.key === " ") {
@@ -204,7 +210,7 @@ export class FileHistoryModal extends Modal {
     }
     if (start > 0) {
       listEl.createEl("p", {
-        cls: "r2os-history-empty",
+        cls: "privatesync-history-empty",
         text: "Older versions were removed by retention.",
       });
     }
@@ -230,14 +236,17 @@ export class FileHistoryModal extends Modal {
     this.renderList(deps);
     const { detailEl } = this;
     detailEl.empty();
-    detailEl.createDiv({ cls: "r2os-history-loading", text: "Loading…" });
+    detailEl.createDiv({
+      cls: "privatesync-history-loading",
+      text: "Loading…",
+    });
     let loaded: Loaded;
     try {
       loaded = await this.loadVersion(deps, v);
     } catch (e) {
       if (this.selected !== v) return;
       detailEl.empty();
-      detailEl.createDiv({ cls: "r2os-error", text: describeError(e) });
+      detailEl.createDiv({ cls: "privatesync-error", text: describeError(e) });
       return;
     }
     if (this.selected === v) this.renderDetail(deps, v, loaded);
@@ -250,7 +259,7 @@ export class FileHistoryModal extends Modal {
   ): void {
     const { detailEl } = this;
     detailEl.empty();
-    const bar = detailEl.createDiv({ cls: "r2os-history-bar" });
+    const bar = detailEl.createDiv({ cls: "privatesync-history-bar" });
     const canDiff = loaded.text !== null && this.current?.text != null;
     const mode = canDiff ? this.mode : "preview";
     if (canDiff) {
@@ -266,7 +275,7 @@ export class FileHistoryModal extends Modal {
         });
       }
     }
-    bar.createDiv({ cls: "r2os-history-spacer" });
+    bar.createDiv({ cls: "privatesync-history-spacer" });
     const isCurrent = v.sha256 === this.currentSha;
     const restore = bar.createEl("button", {
       text: isCurrent ? "This is the current version" : "Restore this version",
@@ -275,13 +284,16 @@ export class FileHistoryModal extends Modal {
     restore.disabled = isCurrent || this.busy;
     restore.addEventListener("click", () => void this.restore(v, restore));
 
-    const view = detailEl.createDiv({ cls: "r2os-history-view" });
+    const view = detailEl.createDiv({ cls: "privatesync-history-view" });
     if (loaded.text === null) {
       view.createEl("p", {
         text: `No preview: ${formatSize(v.size)}, not text or too large. SHA-256 ${v.sha256}.`,
       });
     } else if (mode === "preview") {
-      view.createEl("pre", { cls: "r2os-history-text", text: loaded.text });
+      view.createEl("pre", {
+        cls: "privatesync-history-text",
+        text: loaded.text,
+      });
     } else {
       this.renderDiff(view, loaded.text, this.current!.text!);
     }
@@ -289,10 +301,10 @@ export class FileHistoryModal extends Modal {
 
   private renderDiff(el: HTMLElement, before: string, after: string): void {
     el.createEl("p", {
-      cls: "r2os-history-caption",
+      cls: "privatesync-history-caption",
       text: "From this version (−) to the current file (+).",
     });
-    const pre = el.createEl("pre", { cls: "r2os-history-diff" });
+    const pre = el.createEl("pre", { cls: "privatesync-history-diff" });
     const diff = lineDiff(before, after);
     if (diff.every((d) => d.kind === "same" || d.kind === "skipped")) {
       pre.createDiv({ text: "No differences in the text." });
@@ -301,13 +313,16 @@ export class FileHistoryModal extends Modal {
     for (const d of diff) {
       if (d.kind === "skipped") {
         pre.createDiv({
-          cls: "r2os-diff-skipped",
+          cls: "privatesync-diff-skipped",
           text: `… ${d.count} unchanged line${d.count === 1 ? "" : "s"}`,
         });
         continue;
       }
       const sign = d.kind === "added" ? "+" : d.kind === "removed" ? "−" : " ";
-      pre.createDiv({ cls: `r2os-diff-${d.kind}`, text: `${sign} ${d.text}` });
+      pre.createDiv({
+        cls: `privatesync-diff-${d.kind}`,
+        text: `${sign} ${d.text}`,
+      });
     }
   }
 
@@ -339,7 +354,7 @@ export class FileHistoryModal extends Modal {
 
 // --------------------------------------------------------- deleted files
 
-async function openDeletedFiles(plugin: R2SyncPlugin): Promise<void> {
+async function openDeletedFiles(plugin: PrivateSyncPlugin): Promise<void> {
   const deps = plugin.historyDeps();
   if (!deps) return;
   let deleted: DeletedFileInfo[];
@@ -359,7 +374,7 @@ async function openDeletedFiles(plugin: R2SyncPlugin): Promise<void> {
 class DeletedFilesModal extends FuzzySuggestModal<DeletedFileInfo> {
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
     private readonly deleted: DeletedFileInfo[],
   ) {
     super(app);
@@ -381,7 +396,7 @@ class DeletedFilesModal extends FuzzySuggestModal<DeletedFileInfo> {
     super.renderSuggestion(match, el);
     const d = match.item;
     el.createEl("small", {
-      cls: "r2os-suggestion-note",
+      cls: "privatesync-suggestion-note",
       text: `Deleted ${formatTime(d.deletedTs)} by ${d.deletedBy} · ${formatSize(d.last.size)}`,
     });
   }

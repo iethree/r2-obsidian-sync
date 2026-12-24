@@ -131,7 +131,7 @@ beforeEach(() => {
   includeConfig = false;
   adapter = new ObsidianVaultAdapter(fake.app, {
     includeConfig: () => includeConfig,
-    skipFolder: (p) => p === ".obsidian/plugins/r2os-sync",
+    skipFolder: (p) => p === ".obsidian/plugins/privatesync",
   });
 });
 
@@ -181,12 +181,12 @@ describe("config folder", () => {
     fake.raw.set(".obsidian/app.json", { data: text("{}"), mtime: 7 });
     fake.rawFolders.add(".obsidian/plugins");
     fake.rawFolders.add(".obsidian/plugins/dataview");
-    fake.rawFolders.add(".obsidian/plugins/r2os-sync");
+    fake.rawFolders.add(".obsidian/plugins/privatesync");
     fake.raw.set(".obsidian/plugins/dataview/main.js", {
       data: text("js"),
       mtime: 8,
     });
-    fake.raw.set(".obsidian/plugins/r2os-sync/data.json", {
+    fake.raw.set(".obsidian/plugins/privatesync/data.json", {
       data: text("secret"),
       mtime: 9,
     });

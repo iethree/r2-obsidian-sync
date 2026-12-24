@@ -3,7 +3,7 @@
 
 import { type App, Modal, Setting } from "obsidian";
 import { unlockAccount } from "../account.ts";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import { describeProblem } from "../status.ts";
 import { RecoveryFlow, recoveryLink } from "./recovery-flow.ts";
 
@@ -12,7 +12,7 @@ export class UnlockModal extends Modal {
 
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
   ) {
     super(app);
     this.recovery = new RecoveryFlow({
@@ -42,7 +42,7 @@ export class UnlockModal extends Modal {
     const el = this.contentEl;
     el.empty();
     if (intro) el.createEl("p", { text: intro });
-    const error = el.createDiv({ cls: "r2os-error" });
+    const error = el.createDiv({ cls: "privatesync-error" });
     return { el, error };
   }
 

@@ -3,7 +3,7 @@
 // `plugin.registerSettingsSection` instead of editing this file.
 
 import { type App, PluginSettingTab, Setting } from "obsidian";
-import type R2SyncPlugin from "./main.ts";
+import type PrivateSyncPlugin from "./main.ts";
 import { DEBOUNCE_LIMITS, isConfigured } from "./settings.ts";
 import { detectSecretStorage } from "./device-key-store.ts";
 
@@ -24,7 +24,7 @@ export interface SettingsSection {
 export class SyncSettingTab extends PluginSettingTab {
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
   ) {
     super(app, plugin);
   }
@@ -39,7 +39,7 @@ export class SyncSettingTab extends PluginSettingTab {
   }
 }
 
-export function builtInSections(plugin: R2SyncPlugin): SettingsSection[] {
+export function builtInSections(plugin: PrivateSyncPlugin): SettingsSection[] {
   return [
     connectionSection(plugin),
     unlockSection(plugin),
@@ -48,7 +48,7 @@ export function builtInSections(plugin: R2SyncPlugin): SettingsSection[] {
   ];
 }
 
-function connectionSection(plugin: R2SyncPlugin): SettingsSection {
+function connectionSection(plugin: PrivateSyncPlugin): SettingsSection {
   return {
     id: "connection",
     title: "Connection",
@@ -102,7 +102,7 @@ function connectionSection(plugin: R2SyncPlugin): SettingsSection {
   };
 }
 
-function unlockSection(plugin: R2SyncPlugin): SettingsSection {
+function unlockSection(plugin: PrivateSyncPlugin): SettingsSection {
   return {
     id: "unlock",
     title: "Unlock",
@@ -130,7 +130,7 @@ function unlockSection(plugin: R2SyncPlugin): SettingsSection {
   };
 }
 
-function syncSection(plugin: R2SyncPlugin): SettingsSection {
+function syncSection(plugin: PrivateSyncPlugin): SettingsSection {
   const seconds = (ms: number) => String(ms / 1000);
   return {
     id: "sync",
@@ -193,7 +193,7 @@ function syncSection(plugin: R2SyncPlugin): SettingsSection {
   };
 }
 
-function exclusionsSection(plugin: R2SyncPlugin): SettingsSection {
+function exclusionsSection(plugin: PrivateSyncPlugin): SettingsSection {
   let timer: number | null = null;
   return {
     id: "exclusions",

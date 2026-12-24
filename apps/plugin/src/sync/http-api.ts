@@ -20,7 +20,7 @@ import {
   PushCommitResponse,
   PutChunkResponse,
   routes,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { ApiError, type GcApiClient, type PushCommitResult } from "./api.ts";
 
 export interface HttpRequest {
@@ -63,7 +63,7 @@ export function fetchTransport(
 }
 
 export interface HttpApiClientOptions {
-  /** The Worker's URL, for example `https://sync.example.workers.dev`. */
+  /** The Worker's URL, for example `https://privatesync.infopanel.org`. */
   baseUrl: string;
   deviceToken: string;
   transport?: HttpTransport;

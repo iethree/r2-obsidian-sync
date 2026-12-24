@@ -13,7 +13,7 @@ import {
   type RecoveryChoice,
   type RotationResult,
 } from "../devices.ts";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import { describeProblem } from "../status.ts";
 
 export class RotateModal extends Modal {
@@ -21,7 +21,7 @@ export class RotateModal extends Modal {
 
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
     private readonly options: { reason?: string; onClose?: () => void } = {},
   ) {
     super(app);
@@ -43,7 +43,7 @@ export class RotateModal extends Modal {
     const el = this.contentEl;
     el.empty();
     el.createEl("p", { text: intro });
-    const error = el.createDiv({ cls: "r2os-error" });
+    const error = el.createDiv({ cls: "privatesync-error" });
     return { el, error };
   }
 
@@ -139,7 +139,7 @@ export class RotateModal extends Modal {
     const { el, error } = this.page(
       "Your new recovery key. Print it or store it somewhere safe and offline. It is shown only this once. Your current recovery key stops working when you rotate.",
     );
-    el.createEl("pre", { text: recoveryKey, cls: "r2os-recovery-key" });
+    el.createEl("pre", { text: recoveryKey, cls: "privatesync-recovery-key" });
     new Setting(el).addButton((b) =>
       b.setButtonText("Copy").onClick(async () => {
         await navigator.clipboard.writeText(recoveryKey);
@@ -205,7 +205,7 @@ export class RotateModal extends Modal {
     );
     if (result.skippedVaults.length > 0) {
       el.createEl("p", {
-        cls: "r2os-error",
+        cls: "privatesync-error",
         text: `${result.skippedVaults.length} vault(s) did not open with the old key and were left as they were: ${result.skippedVaults.join(", ")}.`,
       });
     }

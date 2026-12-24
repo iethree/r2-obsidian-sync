@@ -3,7 +3,7 @@ import {
   deriveVaultSubkeys,
   generateVaultKey,
   type VaultSubkeys,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   type HeadNotifier,
   SyncSession,
@@ -79,7 +79,7 @@ async function harness(
     api: options.api ?? server.client(deviceId),
     index: new MemoryIndexStore(),
     clock,
-    isExcluded: (p) => p.startsWith(".obsidian/plugins/r2os-sync/"),
+    isExcluded: (p) => p.startsWith(".obsidian/plugins/privatesync/"),
   });
   const socket = new FakeNotifier();
   const events: SyncEvent[] = [];
@@ -140,7 +140,7 @@ describe("start", () => {
   test("starts the socket and pushes files made while not watching", async () => {
     const vault = new MemoryVault(clock);
     await vault.writeText("old.md", "made offline");
-    await vault.writeText(".obsidian/plugins/r2os-sync/data.json", "token");
+    await vault.writeText(".obsidian/plugins/privatesync/data.json", "token");
     const h = await harness({ vault });
     await h.session.start();
     expect(h.socket.log).toEqual(["start"]);

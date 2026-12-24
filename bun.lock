@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "r2-obsidian-sync",
+      "name": "privatesync",
       "devDependencies": {
         "@types/bun": "latest",
       },
@@ -12,12 +12,12 @@
       },
     },
     "apps/plugin": {
-      "name": "@r2os/plugin",
+      "name": "@privatesync/plugin",
       "version": "0.0.0",
       "dependencies": {
         "@noble/hashes": "^2.5.1",
-        "@r2os/crypto": "workspace:*",
-        "@r2os/protocol": "workspace:*",
+        "@privatesync/crypto": "workspace:*",
+        "@privatesync/protocol": "workspace:*",
         "node-diff3": "^4.0.0",
       },
       "devDependencies": {
@@ -26,10 +26,10 @@
       },
     },
     "apps/worker": {
-      "name": "@r2os/worker",
+      "name": "@privatesync/worker",
       "version": "0.0.0",
       "dependencies": {
-        "@r2os/protocol": "workspace:*",
+        "@privatesync/protocol": "workspace:*",
         "zod": "^4.6.7",
       },
       "devDependencies": {
@@ -38,7 +38,7 @@
       },
     },
     "packages/crypto": {
-      "name": "@r2os/crypto",
+      "name": "@privatesync/crypto",
       "version": "0.0.0",
       "dependencies": {
         "@noble/ciphers": "^2.5.0",
@@ -48,20 +48,20 @@
       },
     },
     "packages/protocol": {
-      "name": "@r2os/protocol",
+      "name": "@privatesync/protocol",
       "version": "0.0.0",
       "dependencies": {
         "zod": "^4.6.7",
       },
     },
     "tests/e2e": {
-      "name": "@r2os/e2e",
+      "name": "@privatesync/e2e",
       "version": "0.0.0",
       "dependencies": {
-        "@r2os/crypto": "workspace:*",
-        "@r2os/plugin": "workspace:*",
-        "@r2os/protocol": "workspace:*",
-        "@r2os/worker": "workspace:*",
+        "@privatesync/crypto": "workspace:*",
+        "@privatesync/plugin": "workspace:*",
+        "@privatesync/protocol": "workspace:*",
+        "@privatesync/worker": "workspace:*",
       },
       "devDependencies": {
         "@cloudflare/workers-types": "^5.20261217.1",
@@ -223,15 +223,15 @@
 
     "@poppinss/exception": ["@poppinss/exception@1.2.3", "", {}, "sha512-dCED+QRChTVatE9ibtoaxc+WkdzOSjYTKi/+uacHWIsfodVfpsueo3+DKpgU5Px8qXjgmXkSvhXvSCz3fnP9lw=="],
 
-    "@r2os/crypto": ["@r2os/crypto@workspace:packages/crypto"],
+    "@privatesync/crypto": ["@privatesync/crypto@workspace:packages/crypto"],
 
-    "@r2os/e2e": ["@r2os/e2e@workspace:tests/e2e"],
+    "@privatesync/e2e": ["@privatesync/e2e@workspace:tests/e2e"],
 
-    "@r2os/plugin": ["@r2os/plugin@workspace:apps/plugin"],
+    "@privatesync/plugin": ["@privatesync/plugin@workspace:apps/plugin"],
 
-    "@r2os/protocol": ["@r2os/protocol@workspace:packages/protocol"],
+    "@privatesync/protocol": ["@privatesync/protocol@workspace:packages/protocol"],
 
-    "@r2os/worker": ["@r2os/worker@workspace:apps/worker"],
+    "@privatesync/worker": ["@privatesync/worker@workspace:apps/worker"],
 
     "@sindresorhus/is": ["@sindresorhus/is@7.2.0", "", {}, "sha512-P1Cz1dWaFfR4IR+U13mqqiGsLFf1KbayybWwdd2vfctdV6hDpUkgCY0nKOLLTMSoRd/jJNjtbqzf13K8DCCXQw=="],
 

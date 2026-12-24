@@ -3,7 +3,11 @@
 // the file plus one chunk per download slot, not every chunk plus a joined
 // copy of them (twice the file).
 
-import { CHUNK_SIZE, decryptChunk, type VaultSubkeys } from "@r2os/crypto";
+import {
+  CHUNK_SIZE,
+  decryptChunk,
+  type VaultSubkeys,
+} from "@privatesync/crypto";
 import type { ApiClient } from "./api.ts";
 import { IntegrityError } from "./errors.ts";
 import { mapLimit } from "./util.ts";

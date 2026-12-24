@@ -4,13 +4,13 @@
 // writing and GC see every path on the server, including the ones this
 // device excludes.
 
-import type { VaultSubkeys } from "@r2os/crypto";
+import type { VaultSubkeys } from "@privatesync/crypto";
 import {
   type Checkpoint,
   type CheckpointFile,
   type Commit,
   FORMAT_VERSION,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import type { ApiClient } from "./api.ts";
 import { decodeCheckpoint, decodeCommit } from "./codec.ts";
 import { ProtocolError } from "./errors.ts";

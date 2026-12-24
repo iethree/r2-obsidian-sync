@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DeviceId } from "@r2os/protocol";
+import { DeviceId } from "@privatesync/protocol";
 import {
   newDeviceId,
   newDeviceToken,

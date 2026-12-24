@@ -7,7 +7,7 @@
 // snapshot is folded from the server's log, not from this device's index,
 // which leaves out the paths this device excludes.
 
-import type { VaultSubkeys } from "@r2os/crypto";
+import type { VaultSubkeys } from "@privatesync/crypto";
 import { ApiError, type ApiClient } from "./api.ts";
 import { encodeCheckpoint } from "./codec.ts";
 import { buildCheckpoint } from "./snapshot.ts";

@@ -6,8 +6,8 @@ import {
   deriveVaultSubkeys,
   generateVaultKey,
   type VaultSubkeys,
-} from "@r2os/crypto";
-import { type Checkpoint, commitChunks } from "@r2os/protocol";
+} from "@privatesync/crypto";
+import { type Checkpoint, commitChunks } from "@privatesync/protocol";
 import type { ApiClient } from "./api.ts";
 import {
   decodeCommit,
@@ -951,9 +951,10 @@ describe("push pipeline", () => {
   });
 
   test("excluded paths are neither pushed nor applied", async () => {
-    const isExcluded = (p: string) => p.startsWith(".obsidian/plugins/r2os/");
+    const isExcluded = (p: string) =>
+      p.startsWith(".obsidian/plugins/privatesync/");
     const a = await device("device-A0000", { isExcluded });
-    await a.write(".obsidian/plugins/r2os/data.json", '{"token":1}');
+    await a.write(".obsidian/plugins/privatesync/data.json", '{"token":1}');
     await a.write("note.md", "n");
     await a.sync();
     expect(
@@ -962,10 +963,10 @@ describe("push pipeline", () => {
 
     // Even if another device pushes such a path, it is not applied.
     const rogue = await device("device-R0000");
-    await rogue.write(".obsidian/plugins/r2os/data.json", "evil");
+    await rogue.write(".obsidian/plugins/privatesync/data.json", "evil");
     await rogue.sync();
     await a.sync();
-    expect(a.vault.text(".obsidian/plugins/r2os/data.json")).toBe(
+    expect(a.vault.text(".obsidian/plugins/privatesync/data.json")).toBe(
       '{"token":1}',
     );
   });

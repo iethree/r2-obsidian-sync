@@ -14,7 +14,7 @@ import {
   WS_PROTOCOL,
   routes,
   wsProtocols,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import type { Env } from "./env.ts";
 import { vaultRecord } from "./fixtures.test-helpers.ts";
 import { MemoryBucket } from "./memory-bucket.test-helpers.ts";

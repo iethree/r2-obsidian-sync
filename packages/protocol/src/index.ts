@@ -1,5 +1,5 @@
 /**
- * `@r2os/protocol`: formats shared by the plugin and the Worker (§4, §5.1 of
+ * `@privatesync/protocol`: formats shared by the plugin and the Worker (§4, §5.1 of
  * docs/technical-plan.md). Zod schemas double as TypeScript types: `Commit` is
  * both the validator and `z.infer` of it. Runs in browsers and Workers; it
  * uses no Node or Bun APIs.

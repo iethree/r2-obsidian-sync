@@ -8,7 +8,7 @@
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { open, seal, type VaultSubkeys } from "@r2os/crypto";
+import { open, seal, type VaultSubkeys } from "@privatesync/crypto";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -16,7 +16,7 @@ import {
   Commit,
   commitChunks,
   type StoredCommit,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { ProtocolError } from "./errors.ts";
 
 type MetaKey = Pick<VaultSubkeys, "meta">;

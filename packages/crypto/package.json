@@ -1,5 +1,5 @@
 {
-  "name": "@r2os/crypto",
+  "name": "@privatesync/crypto",
   "version": "0.0.0",
   "description": "Keys, X-Wing, Argon2id, AEAD envelope and chunk IDs",
   "private": true,

@@ -17,8 +17,8 @@
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { KEY_LENGTH, XWING_SEED_LENGTH } from "@r2os/crypto";
-import { base64UrlToBytes, bytesToBase64Url } from "@r2os/protocol";
+import { KEY_LENGTH, XWING_SEED_LENGTH } from "@privatesync/crypto";
+import { base64UrlToBytes, bytesToBase64Url } from "@privatesync/protocol";
 
 export interface DeviceKeyStore {
   /** Whether this device can remember an unlock at all. */

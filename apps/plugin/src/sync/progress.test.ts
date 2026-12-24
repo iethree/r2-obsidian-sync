@@ -4,7 +4,7 @@ import {
   deriveVaultSubkeys,
   generateVaultKey,
   type VaultSubkeys,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import { SyncEngine } from "./engine.ts";
 import { MemoryIndexStore } from "./index-store.ts";
 import {

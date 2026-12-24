@@ -3,7 +3,7 @@ import { isBase64Url } from "./base64url.ts";
 
 /**
  * Opaque bytes in JSON (keys, KEM ciphertexts, encrypted envelopes), as
- * unpadded base64url. Protocol does not look inside them; `@r2os/crypto`
+ * unpadded base64url. Protocol does not look inside them; `@privatesync/crypto`
  * produces and opens them.
  */
 export const Bytes = z

@@ -26,7 +26,7 @@ kanban board, along with anything that failed.
 
 - [ ] Install the plugin on the phone with BRAT ([install.md §2](install.md#with-brat)),
       in a new empty vault.
-- [ ] "R2 Encrypted Sync" turns on without an error notice.
+- [ ] "PrivateSync" turns on without an error notice.
 - [ ] The command palette lists the plugin's commands, including "Run crypto
       benchmark (debug)".
 - [ ] The settings tab opens and shows "Not set up".
@@ -49,7 +49,7 @@ background.
 
 ## 3. Setup and unlock
 
-- [ ] On Desktop, open Settings > R2 Encrypted Sync > Devices and click Pair
+- [ ] On Desktop, open Settings > PrivateSync > Devices and click Pair
       next to "Pair a new device". It shows a pairing code.
 - [ ] On the phone, open setup, enter the Worker URL, set "Sign in with" to
       "Pairing code (another device)", enter the code and click Connect. Both

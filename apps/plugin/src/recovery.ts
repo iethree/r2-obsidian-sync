@@ -17,8 +17,8 @@ import {
   newKdfParams,
   unwrapMasterKeyWithRecoveryKey,
   wrapMasterKeyWithPassphrase,
-} from "@r2os/crypto";
-import type { Keyring } from "@r2os/protocol";
+} from "@privatesync/crypto";
+import type { Keyring } from "@privatesync/protocol";
 import { type AccountClient, NoAccountError } from "./account.ts";
 import { parseTypedRecoveryKey, WrongRecoveryKeyError } from "./devices.ts";
 import { decodeKeyring, replacePassphraseWrap } from "./keyring.ts";

@@ -9,7 +9,7 @@ import type {
   PutKeyringRequest,
   RotateKeyringRequest,
   VaultRecord,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { DurableObject } from "cloudflare:workers";
 import {
   AccountService,

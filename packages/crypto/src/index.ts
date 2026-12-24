@@ -1,5 +1,5 @@
 /**
- * @r2os/crypto: key hierarchy, X-Wing KEM, Argon2id, AEAD envelope and chunk
+ * @privatesync/crypto: key hierarchy, X-Wing KEM, Argon2id, AEAD envelope and chunk
  * IDs (docs/technical-plan.md §3). Pure TypeScript on the noble libraries and
  * hash-wasm, with no Node or Bun APIs, so it runs on Obsidian mobile.
  */

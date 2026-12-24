@@ -21,7 +21,7 @@ import {
   type ListVaultsResponse,
   type PutKeyringResponse,
   type RotateKeyringResponse,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { HttpError, json, noContent, readJson } from "./http.ts";
 import { deviceRoute, publicRoute, type Route } from "./router.ts";
 import { secretsEqual } from "./secrets.ts";

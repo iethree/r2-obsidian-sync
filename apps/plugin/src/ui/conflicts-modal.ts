@@ -2,7 +2,7 @@
 // §4.3, §6.5).
 
 import { type App, Modal, Setting } from "obsidian";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 
 export interface ConflictEntry {
   /** The file that kept the local version. */
@@ -16,7 +16,7 @@ export interface ConflictEntry {
 export class ConflictsModal extends Modal {
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
   ) {
     super(app);
   }

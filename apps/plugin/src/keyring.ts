@@ -1,19 +1,19 @@
-// Converts between `@r2os/crypto`'s wrap types, which hold raw bytes, and
-// `@r2os/protocol`'s JSON keyring and device wraps, which hold unpadded
+// Converts between `@privatesync/crypto`'s wrap types, which hold raw bytes, and
+// `@privatesync/protocol`'s JSON keyring and device wraps, which hold unpadded
 // base64url strings.
 
 import type {
   DeviceWrap as CryptoDeviceWrap,
   KdfParams,
   PassphraseWrap,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
   DeviceWrap,
   FORMAT_VERSION,
   Keyring,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 
 /** The keyring with its byte fields decoded. */
 export interface DecodedKeyring {

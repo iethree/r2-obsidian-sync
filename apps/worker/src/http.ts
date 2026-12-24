@@ -1,6 +1,6 @@
 // Response builders and request-body parsing shared by every route.
 
-import type { ErrorResponse } from "@r2os/protocol";
+import type { ErrorResponse } from "@privatesync/protocol";
 import type { z } from "zod";
 
 /** Largest JSON request body accepted. Account payloads are a few KiB. */

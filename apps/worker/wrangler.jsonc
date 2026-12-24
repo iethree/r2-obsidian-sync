@@ -2,13 +2,18 @@
 // run under `bun test` (docs/technical-plan.md §5).
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "r2-obsidian-sync",
+  "name": "privatesync",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
 
+  // Served at the custom domain only. Cloudflare creates its DNS record and
+  // certificate on deploy; the zone infopanel.org must be in the same account.
+  "routes": [{ "pattern": "privatesync.infopanel.org", "custom_domain": true }],
+  "workers_dev": false,
+
   // Encrypted chunks and checkpoints.
-  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "r2-obsidian-sync" }],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "privatesync" }],
 
   // AccountDO: one instance for the account. VaultDO: one instance per vault.
   "durable_objects": {

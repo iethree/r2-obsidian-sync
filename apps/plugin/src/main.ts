@@ -17,7 +17,7 @@ import {
   DecryptionError,
   generateDeviceKeyPair,
   type VaultSubkeys,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   type DeviceKeyStore,
   detectSecretStorage,
@@ -85,7 +85,7 @@ interface OpenSession {
   meter: ProgressMeter;
 }
 
-export default class R2SyncPlugin extends Plugin {
+export default class PrivateSyncPlugin extends Plugin {
   declare settings: PluginSettings;
   /** Conflict copies made since the user last cleared the list. */
   conflicts: ConflictEntry[] = [];
@@ -467,7 +467,7 @@ export default class R2SyncPlugin extends Plugin {
         // seed, and the passphrase unlock registers a fresh key.
         await store.clear();
       } else if (!(e instanceof UnverifiedUnlockError)) {
-        console.error("r2os: unlock with the device key failed", e);
+        console.error("privatesync: unlock with the device key failed", e);
       }
       return false;
     } finally {
@@ -494,7 +494,7 @@ export default class R2SyncPlugin extends Plugin {
       return true;
     } catch (e) {
       if (e instanceof DecryptionError) await store.clearLegacyMasterKey();
-      else console.error("r2os: unlock failed", e);
+      else console.error("privatesync: unlock failed", e);
       return false;
     } finally {
       legacy.fill(0);
@@ -563,7 +563,7 @@ export default class R2SyncPlugin extends Plugin {
       );
       return true;
     } catch (e) {
-      console.warn("r2os: could not register this device's key", e);
+      console.warn("privatesync: could not register this device's key", e);
       return false;
     } finally {
       seed?.fill(0);
@@ -671,7 +671,7 @@ export default class R2SyncPlugin extends Plugin {
         // The key was checked when it was unlocked; "device-wrap" checks it
         // against the commitment again and skips re-registering the key.
         .then(() => this.unlockWith(mk, "device-wrap"))
-        .catch((e) => console.error("r2os: restart failed", e));
+        .catch((e) => console.error("privatesync: restart failed", e));
     }, 1000);
   }
 
@@ -781,7 +781,7 @@ export default class R2SyncPlugin extends Plugin {
       scanOnTick: () => this.settings.syncConfig,
       onChange: () => this.refreshStatus(),
       onEvent: (event) => this.onSyncEvent(event),
-      onError: (error) => console.warn("r2os: sync failed", error),
+      onError: (error) => console.warn("privatesync: sync failed", error),
       abandonRequests: () => this.transport.abandonPending(),
     });
     const history = new VersionHistory({ vaultId: s.vaultId, keys, api });

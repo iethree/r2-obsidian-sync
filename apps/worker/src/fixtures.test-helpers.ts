@@ -1,6 +1,6 @@
 // Valid protocol objects shared by the tests.
 
-import type { DeviceWrap, Keyring, VaultRecord } from "@r2os/protocol";
+import type { DeviceWrap, Keyring, VaultRecord } from "@privatesync/protocol";
 
 export const bytes = "AAECAwQFBgcICQ"; // 0..9 in base64url
 

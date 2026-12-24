@@ -1,5 +1,5 @@
 // The "Run crypto benchmark" debug command (plan §3.6, §6.6): runs
-// `@r2os/crypto`'s benchmark on this device and shows which Argon2 backend
+// `@privatesync/crypto`'s benchmark on this device and shows which Argon2 backend
 // unlocking uses, so the Argon2id cost can be checked on a real phone. See
 // docs/mobile-testing.md.
 
@@ -8,7 +8,7 @@ import {
   DEFAULT_KDF_COST,
   detectArgon2Backend,
   runBenchmark,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 
 export function registerBenchmarkCommand(plugin: Plugin): void {
   plugin.addCommand({
@@ -56,7 +56,7 @@ export class BenchmarkModal extends Modal {
         "It takes up to a minute on a phone; keep the app in the foreground. " +
         "Copy the results into the test checklist (docs/mobile-testing.md).",
     });
-    this.output = contentEl.createEl("pre", { cls: "r2os-benchmark" });
+    this.output = contentEl.createEl("pre", { cls: "privatesync-benchmark" });
     const buttons = contentEl.createDiv({ cls: "modal-button-container" });
     const again = buttons.createEl("button", { text: "Run again" });
     again.addEventListener("click", () => void this.run());
@@ -90,7 +90,7 @@ export class BenchmarkModal extends Modal {
     const t0 = performance.now();
     try {
       const { m, t, p } = DEFAULT_KDF_COST;
-      this.log(`R2 Obsidian Sync ${this.version} crypto benchmark`);
+      this.log(`PrivateSync ${this.version} crypto benchmark`);
       this.log(`Platform: ${platformName()}`);
       this.log(`User agent: ${navigator.userAgent}`);
       const backend = await detectArgon2Backend();

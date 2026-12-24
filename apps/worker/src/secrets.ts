@@ -1,6 +1,6 @@
 // Random secrets and the hashes the server stores in their place.
 
-import { bytesToBase64Url } from "@r2os/protocol";
+import { bytesToBase64Url } from "@privatesync/protocol";
 
 function randomBytes(length: number): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(length));

@@ -1,6 +1,9 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { ListCommitsResponse, MAX_COMMITS_PER_PAGE } from "@r2os/protocol";
+import {
+  ListCommitsResponse,
+  MAX_COMMITS_PER_PAGE,
+} from "@privatesync/protocol";
 import { FakeClock, sqliteExecutor } from "./sqlite.test-helpers.ts";
 import {
   MAX_COMMIT_PAGE_PAYLOAD_BYTES,

@@ -1,4 +1,4 @@
-# r2-obsidian-sync
+# privatesync
 
 Syncs Obsidian vaults to a Cloudflare R2 bucket with end-to-end, post-quantum
 encryption. See [spec.md](spec.md) for the requirements and
@@ -17,14 +17,14 @@ encryption. See [spec.md](spec.md) for the requirements and
 
 A [Bun workspaces](https://bun.com/docs/pm/workspaces) monorepo:
 
-| Path                 | Package          | Runs in                        |
-| -------------------- | ---------------- | ------------------------------ |
-| `packages/crypto/`   | `@r2os/crypto`   | Obsidian (desktop and mobile)  |
-| `packages/protocol/` | `@r2os/protocol` | Obsidian and the Worker        |
-| `apps/worker/`       | `@r2os/worker`   | Cloudflare Workers             |
-| `apps/plugin/`       | `@r2os/plugin`   | Obsidian (desktop and mobile)  |
-| `tests/e2e/`         | `@r2os/e2e`      | `bun test` (plugin + Worker)   |
-| `docs/`              |                  | Design, deploy and format docs |
+| Path                 | Package                 | Runs in                        |
+| -------------------- | ----------------------- | ------------------------------ |
+| `packages/crypto/`   | `@privatesync/crypto`   | Obsidian (desktop and mobile)  |
+| `packages/protocol/` | `@privatesync/protocol` | Obsidian and the Worker        |
+| `apps/worker/`       | `@privatesync/worker`   | Cloudflare Workers             |
+| `apps/plugin/`       | `@privatesync/plugin`   | Obsidian (desktop and mobile)  |
+| `tests/e2e/`         | `@privatesync/e2e`      | `bun test` (plugin + Worker)   |
+| `docs/`              |                         | Design, deploy and format docs |
 
 Each package has its code in `src/` and its tests next to it as `*.test.ts`.
 

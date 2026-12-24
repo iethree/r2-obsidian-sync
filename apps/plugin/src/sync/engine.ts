@@ -11,7 +11,7 @@ import {
   randomBytes,
   splitIntoChunks,
   type VaultSubkeys,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   bytesToBase64Url,
   type Change,
@@ -19,7 +19,7 @@ import {
   commitChunks,
   FORMAT_VERSION,
   MAX_IDS_PER_REQUEST,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { type ApiClient, isCommitsPruned } from "./api.ts";
 import {
   CheckpointWriter,

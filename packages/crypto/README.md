@@ -1,4 +1,4 @@
-# @r2os/crypto
+# @privatesync/crypto
 
 Keys, X-Wing, Argon2id, the AEAD envelope and chunk IDs, per
 [docs/technical-plan.md §3](../../docs/technical-plan.md). The sources use the

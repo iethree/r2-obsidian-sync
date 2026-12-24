@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { RequestUrlParam, RequestUrlResponse } from "obsidian";
-import { MAX_CHUNK_OBJECT_BYTES } from "@r2os/protocol";
+import { MAX_CHUNK_OBJECT_BYTES } from "@privatesync/protocol";
 import { HttpApiClient } from "./sync/http-api.ts";
 import { ManualClock } from "./sync/testing/manual-clock.ts";
 import {

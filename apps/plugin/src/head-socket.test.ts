@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { WS_PING, WS_PONG, WS_PROTOCOL } from "@r2os/protocol";
+import { WS_PING, WS_PONG, WS_PROTOCOL } from "@privatesync/protocol";
 import { HeadSocket, type SocketLike } from "./head-socket.ts";
 import { ManualClock } from "./sync/testing/manual-clock.ts";
 

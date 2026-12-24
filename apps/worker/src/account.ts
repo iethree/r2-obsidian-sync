@@ -13,7 +13,7 @@ import type {
   PutKeyringRequest,
   RotateKeyringRequest,
   VaultRecord,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import {
   newDeviceId,
   newDeviceToken,

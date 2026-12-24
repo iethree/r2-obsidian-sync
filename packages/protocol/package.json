@@ -1,5 +1,5 @@
 {
-  "name": "@r2os/protocol",
+  "name": "@privatesync/protocol",
   "version": "0.0.0",
   "description": "Schemas and types for every object and API payload",
   "private": true,

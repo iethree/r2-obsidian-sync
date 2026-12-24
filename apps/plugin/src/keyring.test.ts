@@ -7,8 +7,8 @@ import {
   generateRecoveryKey,
   wrapMasterKeyWithPassphrase,
   wrapMasterKeyWithRecoveryKey,
-} from "@r2os/crypto";
-import { Keyring } from "@r2os/protocol";
+} from "@privatesync/crypto";
+import { Keyring } from "@privatesync/protocol";
 import {
   decodeKeyring,
   encodeKeyring,

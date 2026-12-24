@@ -24,12 +24,12 @@
 // Limit: a chunk uploaded by a push that never committed is not in the log,
 // so GC cannot find it.
 
-import type { VaultSubkeys } from "@r2os/crypto";
+import type { VaultSubkeys } from "@privatesync/crypto";
 import {
   type Checkpoint,
   type GcResponse,
   MAX_IDS_PER_REQUEST,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { ApiError, type GcApiClient, isCommitsPruned } from "./api.ts";
 import { encodeCheckpoint } from "./codec.ts";
 import { ProtocolError } from "./errors.ts";

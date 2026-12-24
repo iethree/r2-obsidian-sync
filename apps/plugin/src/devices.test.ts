@@ -12,8 +12,8 @@ import {
   unwrapMasterKeyWithRecoveryKey,
   vaultKeyCommitment,
   wrapMasterKeyForDevice,
-} from "@r2os/crypto";
-import { base64UrlToBytes, bytesToBase64Url } from "@r2os/protocol";
+} from "@privatesync/crypto";
+import { base64UrlToBytes, bytesToBase64Url } from "@privatesync/protocol";
 import {
   AccountClient,
   createAccount,

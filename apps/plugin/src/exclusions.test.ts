@@ -3,7 +3,7 @@ import { exclusionFilter, globToRegExp, parsePatterns } from "./exclusions.ts";
 
 const base = {
   configDir: ".obsidian",
-  pluginDir: ".obsidian/plugins/r2os-sync",
+  pluginDir: ".obsidian/plugins/privatesync",
   syncConfig: false,
   patterns: [] as string[],
 };
@@ -13,10 +13,10 @@ describe("exclusionFilter", () => {
     const off = exclusionFilter(base);
     const on = exclusionFilter({ ...base, syncConfig: true });
     for (const f of [off, on]) {
-      expect(f(".obsidian/plugins/r2os-sync/data.json")).toBe(true);
-      expect(f(".obsidian/plugins/r2os-sync")).toBe(true);
+      expect(f(".obsidian/plugins/privatesync/data.json")).toBe(true);
+      expect(f(".obsidian/plugins/privatesync")).toBe(true);
     }
-    expect(on(".obsidian/plugins/r2os-sync-other/main.js")).toBe(false);
+    expect(on(".obsidian/plugins/privatesync-other/main.js")).toBe(false);
   });
 
   test("excludes the config folder unless config sync is on", () => {
@@ -40,7 +40,7 @@ describe("exclusionFilter", () => {
     const f = exclusionFilter({
       ...base,
       configDir: ".config-obs",
-      pluginDir: ".config-obs/plugins/r2os-sync",
+      pluginDir: ".config-obs/plugins/privatesync",
     });
     expect(f(".config-obs/app.json")).toBe(true);
     expect(f(".obsidian/app.json")).toBe(false);

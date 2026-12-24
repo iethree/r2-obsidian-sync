@@ -97,7 +97,7 @@ describe("Node built-ins", () => {
     expect(script).toContain("--format=cjs");
     expect(script).toContain("--target=browser");
     for (const ext of EXTERNALS) expect(script).toContain(ext);
-    const out = mkdtempSync(join(tmpdir(), "r2os-build-"));
+    const out = mkdtempSync(join(tmpdir(), "privatesync-build-"));
     try {
       const outfile = join(out, "main.js");
       const cmd = script.replace(

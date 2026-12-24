@@ -1,5 +1,5 @@
 {
-  "name": "@r2os/plugin",
+  "name": "@privatesync/plugin",
   "version": "0.0.0",
   "description": "Obsidian plugin: sync engine and UI",
   "private": true,
@@ -12,8 +12,8 @@
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",
-    "@r2os/crypto": "workspace:*",
-    "@r2os/protocol": "workspace:*",
+    "@privatesync/crypto": "workspace:*",
+    "@privatesync/protocol": "workspace:*",
     "node-diff3": "^4.0.0"
   },
   "devDependencies": {

@@ -3,7 +3,12 @@
 // it open. The device token travels as a subprotocol (`wsProtocols`), since a
 // browser WebSocket cannot set `Authorization`.
 
-import { HeadMessage, WS_PING, WS_PONG, wsProtocols } from "@r2os/protocol";
+import {
+  HeadMessage,
+  WS_PING,
+  WS_PONG,
+  wsProtocols,
+} from "@privatesync/protocol";
 import { type Clock, systemClock } from "./sync/types.ts";
 
 /** The part of the WebSocket API this module uses. */

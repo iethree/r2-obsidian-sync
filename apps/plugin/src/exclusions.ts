@@ -4,7 +4,7 @@
 export interface ExclusionOptions {
   /** The vault's config folder, usually `.obsidian`. */
   configDir: string;
-  /** This plugin's folder, for example `.obsidian/plugins/r2os-sync`. */
+  /** This plugin's folder, for example `.obsidian/plugins/privatesync`. */
   pluginDir: string;
   /** Sync the config folder (opt-in). */
   syncConfig: boolean;

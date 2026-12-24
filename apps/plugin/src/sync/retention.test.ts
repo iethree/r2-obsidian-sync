@@ -6,8 +6,8 @@ import {
   deriveVaultSubkeys,
   generateVaultKey,
   type VaultSubkeys,
-} from "@r2os/crypto";
-import type { Commit } from "@r2os/protocol";
+} from "@privatesync/crypto";
+import type { Commit } from "@privatesync/protocol";
 import { ApiError } from "./api.ts";
 import { CheckpointWriter } from "./checkpoints.ts";
 import { decodeCheckpoint, decodeCommit, sha256Hex } from "./codec.ts";

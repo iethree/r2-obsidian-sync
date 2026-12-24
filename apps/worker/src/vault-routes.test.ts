@@ -19,7 +19,7 @@ import {
   chunkKey,
   routes,
   wsProtocols,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { handleRequest } from "./app.ts";
 import { MAX_R2_HEADS } from "./vault-routes.ts";
 import { vaultRecord } from "./fixtures.test-helpers.ts";

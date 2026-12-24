@@ -10,7 +10,7 @@ import {
   setSystemTime,
   test,
 } from "bun:test";
-import { chunkId } from "@r2os/crypto";
+import { chunkId } from "@privatesync/crypto";
 import {
   ADMIN_SECRET_HEADER,
   base64UrlToBytes,
@@ -18,7 +18,7 @@ import {
   chunksPrefix,
   GcResponse,
   routes,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { ApiError } from "../../../apps/plugin/src/sync/api.ts";
 import {
   decodeCheckpoint,
@@ -32,7 +32,10 @@ import {
 } from "../../../apps/plugin/src/sync/gc.ts";
 import { ManualClock } from "../../../apps/plugin/src/sync/testing/manual-clock.ts";
 import { MemoryVault } from "../../../apps/plugin/src/sync/testing/memory-vault.ts";
-import { parseRecoveryKey, unwrapMasterKeyWithRecoveryKey } from "@r2os/crypto";
+import {
+  parseRecoveryKey,
+  unwrapMasterKeyWithRecoveryKey,
+} from "@privatesync/crypto";
 import {
   AccountClient as PluginAccountClient,
   listRemoteVaults,

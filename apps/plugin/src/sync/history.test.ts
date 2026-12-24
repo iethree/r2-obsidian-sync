@@ -4,8 +4,12 @@ import {
   generateVaultKey,
   randomBytes,
   type VaultSubkeys,
-} from "@r2os/crypto";
-import { bytesToBase64Url, type Checkpoint, type Commit } from "@r2os/protocol";
+} from "@privatesync/crypto";
+import {
+  bytesToBase64Url,
+  type Checkpoint,
+  type Commit,
+} from "@privatesync/protocol";
 import { ApiError, type GcApiClient } from "./api.ts";
 import {
   decodeCommit,

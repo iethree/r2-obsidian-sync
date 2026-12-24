@@ -11,7 +11,7 @@ import {
   generateVaultKey,
   splitIntoChunks,
   type VaultSubkeys,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import type { ApiClient } from "./api.ts";
 import { downloadChunks } from "./assemble.ts";
 import { sha256Hex } from "./codec.ts";

@@ -4,7 +4,7 @@
 
 import { type App, Modal, Notice, Setting } from "obsidian";
 import { gcResultSummary, gcSummary } from "../gc-summary.ts";
-import type R2SyncPlugin from "../main.ts";
+import type PrivateSyncPlugin from "../main.ts";
 import { retentionPolicy } from "../settings.ts";
 import { describeProblem } from "../status.ts";
 import { type GcOptions, type GcPlan, planGc, runGc } from "../sync/gc.ts";
@@ -18,7 +18,7 @@ export class GcModal extends Modal {
 
   constructor(
     app: App,
-    private readonly plugin: R2SyncPlugin,
+    private readonly plugin: PrivateSyncPlugin,
   ) {
     super(app);
   }
@@ -59,7 +59,7 @@ export class GcModal extends Modal {
       );
       return;
     }
-    const error = contentEl.createDiv({ cls: "r2os-error" });
+    const error = contentEl.createDiv({ cls: "privatesync-error" });
     new Setting(contentEl)
       .setName("Admin secret")
       .setDesc(
@@ -105,7 +105,7 @@ export class GcModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.createDiv({
-      cls: "r2os-error",
+      cls: "privatesync-error",
       text: `Could not read the history: ${describeProblem(e).message}`,
     });
     new Setting(contentEl).addButton((b) =>

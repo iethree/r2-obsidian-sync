@@ -8,7 +8,7 @@ import {
   deriveVaultSubkeys,
   newKdfParams,
   type VaultSubkeys,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   AccountClient,
   createAccount as createAccountKeyring,

@@ -33,7 +33,7 @@ import {
   type PushCommitResponse,
   type PutCheckpointResponse,
   type PutChunkResponse,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { ifAbsent, mapLimit, type BlobBody, type BlobStore } from "./blobs.ts";
 import { HttpError, json, readBytes, readJson } from "./http.ts";
 import {

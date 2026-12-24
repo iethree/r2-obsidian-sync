@@ -1,4 +1,4 @@
-# R2 Obsidian Sync: technical plan
+# PrivateSync: technical plan
 
 Based on the **Spec** doc. The spec's requirements and how this plan meets each one:
 
@@ -20,7 +20,7 @@ Based on the **Spec** doc. The spec's requirements and how this plan meets each 
 │  Plugin                                                             │
 │   ├─ Watcher: vault.on(create|modify|delete|rename) → debounce queue│
 │   ├─ Sync engine: local index (IndexedDB), push, pull, merge        │
-│   ├─ Crypto: @r2os/crypto (pure TS: noble libs + WebCrypto)         │
+│   ├─ Crypto: @privatesync/crypto (pure TS: noble libs + WebCrypto)  │
 │   └─ UI: setup/unlock, status bar, file history modal, settings     │
 └───────────────┬─────────────────────────────────────────────────────┘
                 │ HTTPS (requestUrl) + WebSocket (change notifications)

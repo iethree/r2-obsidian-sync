@@ -12,7 +12,7 @@ import {
   PutKeyringResponse,
   RotateKeyringResponse,
   routes,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { PAIRING_CODE_TTL_MS } from "./account.ts";
 import { handleRequest } from "./app.ts";
 import {

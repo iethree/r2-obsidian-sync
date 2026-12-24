@@ -27,7 +27,7 @@ import type {
   ListCommitsResponse,
   PushCommitRequest,
   StoredCommit,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import { migrate, type Clock, type SqlExecutor } from "./sql.ts";
 
 /**

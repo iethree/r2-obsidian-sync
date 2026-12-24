@@ -1,6 +1,6 @@
 # Install the plugin
 
-The plugin (`apps/plugin`, ID `r2os-sync`, named "R2 Encrypted Sync") runs on
+The plugin (`apps/plugin`, ID `privatesync`, named "PrivateSync") runs on
 Obsidian desktop, iOS and Android. It needs Obsidian 1.6.6 or later. "Remember
 unlock" needs 1.11.4 or later.
 
@@ -25,11 +25,11 @@ the plugin in every vault you want to sync, on every device.
 
 ### Manually
 
-1. Create the folder `<vault>/.obsidian/plugins/r2os-sync/`. The folder name
+1. Create the folder `<vault>/.obsidian/plugins/privatesync/`. The folder name
    must match the plugin ID.
 2. Copy `manifest.json`, `main.js` and `styles.css` into it.
 3. In Obsidian, open Settings > Community plugins. Turn on community plugins if
-   they are off, then turn on "R2 Encrypted Sync". If it is not in the list,
+   they are off, then turn on "PrivateSync". If it is not in the list,
    click the reload button next to "Installed plugins".
 
 On a desktop, use your file manager. `.obsidian` is a hidden folder: on macOS,
@@ -72,7 +72,7 @@ Then, in each vault:
 1. In Settings > Community plugins > Browse, install and turn on "BRAT".
 2. In BRAT's settings, click "Add beta plugin".
 3. Enter the repository as `owner/repo` and choose the latest version.
-4. Turn on "R2 Encrypted Sync" under Community plugins.
+4. Turn on "PrivateSync" under Community plugins.
 
 If the repository is private, first create a GitHub personal access token that
 can read it, and add the token in BRAT's settings. BRAT checks for new releases
@@ -87,8 +87,8 @@ tab or the command palette.
 
 Setup asks for these, in order:
 
-1. **Server.** Enter the Worker URL, for example
-   `https://r2-obsidian-sync.<your-subdomain>.workers.dev`. Leave "Sign in
+1. **Server.** Enter the Worker URL, `https://privatesync.infopanel.org` (see
+   [deploy.md](deploy.md#4-the-worker-url)). Leave "Sign in
    with" on "Admin secret (first device)", enter the admin secret, and click
    Connect. The Worker returns a device token, which the plugin saves.
 2. **Account.** The server has no account yet, so the plugin asks you to create
@@ -115,7 +115,7 @@ and unlocked. The admin secret also works, but a pairing code keeps the admin
 secret off your other devices, and a paired device can unlock without your
 passphrase.
 
-1. On a device that is set up, open Settings > R2 Encrypted Sync > Devices and
+1. On a device that is set up, open Settings > PrivateSync > Devices and
    click **Pair**. (Unlock sync first if the button is greyed out.) The plugin
    shows a code like `ABCDE-FGHJK-MNPQR-STVWX`. It works once, for about 10
    minutes. Keep this window open.
@@ -149,7 +149,7 @@ characters of their ID. The settings tab on each device shows its full ID
 
 ### Revoke a device
 
-In Settings > R2 Encrypted Sync > Devices, click **Revoke** next to the lost
+In Settings > PrivateSync > Devices, click **Revoke** next to the lost
 device and confirm. This deletes the device's token and its wrapped key from
 the server at once, so it can no longer reach the Worker or unlock from the
 server. The device you are using has no Revoke button: revoke it from

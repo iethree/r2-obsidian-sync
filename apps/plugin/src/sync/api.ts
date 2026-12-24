@@ -8,7 +8,7 @@ import type {
   ListCommitsResponse,
   PushCommitRequest,
   PutChunkResponse,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 
 /**
  * The result of `POST /commits`: the new seq; the head on a 409 for a stale

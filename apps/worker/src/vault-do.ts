@@ -9,8 +9,8 @@ import type {
   ListCommitsQuery,
   ListCommitsResponse,
   PushCommitRequest,
-} from "@r2os/protocol";
-import { WS_PING, WS_PONG, WS_PROTOCOL } from "@r2os/protocol";
+} from "@privatesync/protocol";
+import { WS_PING, WS_PONG, WS_PROTOCOL } from "@privatesync/protocol";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env.ts";
 import { errorResponse } from "./http.ts";

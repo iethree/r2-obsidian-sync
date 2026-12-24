@@ -5,7 +5,7 @@
 // - Device key: each device has an X-Wing key pair. It keeps the seed in
 //   secret storage (device-key-store.ts); the server keeps a wrap of MK to
 //   the public key. Unlocking fetches the wrap and decapsulates it.
-// - Pairing: an existing device shows a code (pairing.ts in @r2os/crypto).
+// - Pairing: an existing device shows a code (pairing.ts in @privatesync/crypto).
 //   The new device enrols with it and its public key, the existing device
 //   checks the key's proof and stores a wrap with a proof of its own, and
 //   the new device checks that proof before it trusts the MK inside.
@@ -43,14 +43,14 @@ import {
   wrapVaultKey,
   XWING_PUBLIC_KEY_LENGTH,
   xwingPublicKey,
-} from "@r2os/crypto";
+} from "@privatesync/crypto";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
   type DeviceInfo,
   type EnrollResponse,
   type RotateKeyringRequest,
-} from "@r2os/protocol";
+} from "@privatesync/protocol";
 import {
   AccountClient,
   NoAccountError,
