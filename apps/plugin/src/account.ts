@@ -1,0 +1,333 @@
+// The account side of setup and unlock (plan §6.1): enrolment, the keyring and
+// the vault registry, over the same injectable HTTP transport as the sync
+// engine's `HttpApiClient`. No Obsidian dependency, so it is tested with a
+// fake server.
+
+import {
+  DecryptionError,
+  deriveVaultSubkeys,
+  formatRecoveryKey,
+  generateMasterKey,
+  generateRecoveryKey,
+  generateVaultKey,
+  type KdfParams,
+  newKdfParams,
+  open,
+  randomBytes,
+  seal,
+  unwrapMasterKeyWithPassphrase,
+  unwrapVaultKey,
+  wrapMasterKeyWithPassphrase,
+  wrapMasterKeyWithRecoveryKey,
+  wrapVaultKey,
+} from "@r2os/crypto";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  CreateVaultResponse,
+  type EnrollRequest,
+  EnrollResponse,
+  ErrorResponse,
+  FORMAT_VERSION,
+  GetKeyringResponse,
+  type Keyring,
+  KeyringConflictResponse,
+  ListVaultsResponse,
+  PutKeyringResponse,
+  routes,
+  type VaultRecord,
+} from "@r2os/protocol";
+import { decodeKeyring, encodeKeyring } from "./keyring.ts";
+import { ApiError } from "./sync/api.ts";
+import type {
+  HttpRequest,
+  HttpResponse,
+  HttpTransport,
+} from "./sync/http-api.ts";
+
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+interface Schema<T> {
+  parse(value: unknown): T;
+}
+
+/**
+ * Trims a server URL and drops trailing slashes. Throws unless it is an
+ * `https://` URL, or `http://` to localhost for development.
+ */
+export function normalizeServerUrl(input: string): string {
+  const trimmed = input.trim().replace(/\/+$/, "");
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(
+      "Enter the server URL, for example https://sync.example.workers.dev",
+    );
+  }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
+    throw new Error("The server URL must start with https://");
+  }
+  return trimmed;
+}
+
+/** `wss://…/v1/vaults/:v/ws` for an `https://…` server. */
+export function headSocketUrl(serverUrl: string, vaultId: string): string {
+  return serverUrl.replace(/^http/, "ws") + routes.ws(vaultId);
+}
+
+/** The account routes of §5.1 that setup and unlock need. */
+export class AccountClient {
+  constructor(
+    private readonly serverUrl: string,
+    private readonly transport: HttpTransport,
+    private readonly deviceToken: string | null = null,
+  ) {}
+
+  /** `POST /v1/enroll`, with the admin secret or a pairing code. */
+  async enroll(request: EnrollRequest): Promise<EnrollResponse> {
+    const res = await this.send("POST", routes.enroll(), request, false);
+    return json(res, EnrollResponse);
+  }
+
+  async getKeyring(): Promise<GetKeyringResponse> {
+    return json(await this.send("GET", routes.keyring()), GetKeyringResponse);
+  }
+
+  /** `PUT /v1/keyring`. `{ok: false}` with the stored version on a 409. */
+  async putKeyring(
+    expectedVersion: number,
+    keyring: Keyring,
+  ): Promise<{ ok: boolean; version: number }> {
+    const res = await this.send("PUT", routes.keyring(), {
+      expectedVersion,
+      keyring,
+    });
+    if (res.status === 409) {
+      return {
+        ok: false,
+        version: parse(res, KeyringConflictResponse).version,
+      };
+    }
+    return { ok: true, version: json(res, PutKeyringResponse).version };
+  }
+
+  async listVaults(): Promise<VaultRecord[]> {
+    return json(await this.send("GET", routes.vaults()), ListVaultsResponse)
+      .vaults;
+  }
+
+  async createVault(record: VaultRecord): Promise<VaultRecord> {
+    return json(
+      await this.send("POST", routes.vaults(), record),
+      CreateVaultResponse,
+    );
+  }
+
+  private send(
+    method: HttpRequest["method"],
+    path: string,
+    body?: unknown,
+    auth = true,
+  ): Promise<HttpResponse> {
+    const headers: Record<string, string> = {};
+    if (auth) {
+      if (!this.deviceToken) throw new Error("this device is not enrolled");
+      headers.Authorization = `Bearer ${this.deviceToken}`;
+    }
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    return this.transport({
+      method,
+      url: this.serverUrl + path,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+}
+
+function ok(res: HttpResponse): void {
+  if (res.status >= 200 && res.status < 300) return;
+  let code = "http_error";
+  let message = "";
+  try {
+    const err = ErrorResponse.parse(JSON.parse(decoder.decode(res.body)));
+    code = err.error.code;
+    message = err.error.message;
+  } catch {
+    // Not an ErrorResponse body; report the status alone.
+  }
+  throw new ApiError(res.status, code, message);
+}
+
+function json<T>(res: HttpResponse, schema: Schema<T>): T {
+  ok(res);
+  return parse(res, schema);
+}
+
+function parse<T>(res: HttpResponse, schema: Schema<T>): T {
+  try {
+    return schema.parse(JSON.parse(decoder.decode(res.body)));
+  } catch {
+    throw new ApiError(res.status, "bad_response", "malformed response body");
+  }
+}
+
+// --------------------------------------------------------------- keyring
+
+/** `PUT /v1/keyring` found a keyring already there. */
+export class AccountExistsError extends Error {
+  constructor() {
+    super("This server already has an account. Unlock it instead.");
+    this.name = "AccountExistsError";
+  }
+}
+
+/** The server has no keyring yet. */
+export class NoAccountError extends Error {
+  constructor() {
+    super("This server has no account yet. Create one first.");
+    this.name = "NoAccountError";
+  }
+}
+
+export class WrongPassphraseError extends Error {
+  constructor() {
+    super("Wrong passphrase");
+    this.name = "WrongPassphraseError";
+  }
+}
+
+export interface CreatedAccount {
+  mk: Uint8Array;
+  /** The printable recovery key. Show it once; it is not stored anywhere. */
+  recoveryKey: string;
+}
+
+/**
+ * Creates the account: a new MK, wrapped under the passphrase and under a new
+ * recovery key, stored as keyring version 1. Fails with
+ * {@link AccountExistsError} if the server already has a keyring.
+ */
+export async function createAccount(
+  client: AccountClient,
+  passphrase: string,
+  kdf: KdfParams = newKdfParams(),
+): Promise<CreatedAccount> {
+  const mk = generateMasterKey();
+  const recovery = generateRecoveryKey();
+  const wrap = await wrapMasterKeyWithPassphrase(mk, passphrase, kdf);
+  const keyring = encodeKeyring(
+    wrap,
+    wrapMasterKeyWithRecoveryKey(mk, recovery),
+  );
+  const result = await client.putKeyring(0, keyring);
+  if (!result.ok) throw new AccountExistsError();
+  const recoveryKey = formatRecoveryKey(recovery);
+  recovery.fill(0);
+  return { mk, recoveryKey };
+}
+
+/** True if the server has a keyring, so setup should unlock, not create. */
+export async function hasAccount(client: AccountClient): Promise<boolean> {
+  return (await client.getKeyring()).keyring !== null;
+}
+
+/** Unwraps MK from the server's keyring with the passphrase. */
+export async function unlockAccount(
+  client: AccountClient,
+  passphrase: string,
+): Promise<Uint8Array> {
+  const { keyring } = await client.getKeyring();
+  if (!keyring) throw new NoAccountError();
+  const { passphrase: wrap } = decodeKeyring(keyring);
+  try {
+    return await unwrapMasterKeyWithPassphrase(wrap, passphrase);
+  } catch (e) {
+    if (e instanceof DecryptionError) throw new WrongPassphraseError();
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------- vaults
+
+/** A vault from the registry, with its name decrypted. */
+export interface RemoteVault {
+  vaultId: string;
+  name: string;
+  record: VaultRecord;
+}
+
+/**
+ * The vault name is sealed under the vault's k_meta, with the vault ID as both
+ * the AAD vault and object ID, so a record's name cannot be moved to another
+ * vault.
+ */
+const vaultNameCtx = (vaultId: string) =>
+  ({ vaultId, type: "vault-name", id: vaultId }) as const;
+
+/** Unwraps a vault's key from its registry record. */
+export function openVaultKey(
+  mk: Uint8Array,
+  record: Pick<VaultRecord, "vaultId" | "wrappedVK">,
+): Uint8Array {
+  return unwrapVaultKey(mk, record.vaultId, base64UrlToBytes(record.wrappedVK));
+}
+
+function decryptVaultName(vk: Uint8Array, record: VaultRecord): string {
+  const { meta } = deriveVaultSubkeys(vk);
+  const name = open(
+    meta,
+    base64UrlToBytes(record.encName),
+    vaultNameCtx(record.vaultId),
+  );
+  return decoder.decode(name);
+}
+
+/**
+ * Every vault in the registry. A vault whose key or name does not open under
+ * this MK is left out (it belongs to a rotated or foreign key).
+ */
+export async function listRemoteVaults(
+  client: AccountClient,
+  mk: Uint8Array,
+): Promise<RemoteVault[]> {
+  const out: RemoteVault[] = [];
+  for (const record of await client.listVaults()) {
+    try {
+      const vk = openVaultKey(mk, record);
+      out.push({
+        vaultId: record.vaultId,
+        name: decryptVaultName(vk, record),
+        record,
+      });
+      vk.fill(0);
+    } catch (e) {
+      if (!(e instanceof DecryptionError)) throw e;
+    }
+  }
+  return out;
+}
+
+/** Creates a vault with a new random ID and key, and registers it. */
+export async function createRemoteVault(
+  client: AccountClient,
+  mk: Uint8Array,
+  name: string,
+): Promise<RemoteVault> {
+  const vaultId = bytesToBase64Url(randomBytes(16));
+  const vk = generateVaultKey();
+  const { meta } = deriveVaultSubkeys(vk);
+  const record: VaultRecord = {
+    v: FORMAT_VERSION,
+    vaultId,
+    encName: bytesToBase64Url(
+      seal(meta, encoder.encode(name), vaultNameCtx(vaultId)),
+    ),
+    wrappedVK: bytesToBase64Url(wrapVaultKey(mk, vaultId, vk)),
+  };
+  vk.fill(0);
+  const created = await client.createVault(record);
+  return { vaultId, name, record: created };
+}

@@ -1,0 +1,19 @@
+.r2os-error {
+  color: var(--text-error);
+  margin-bottom: var(--size-4-2);
+}
+
+.r2os-error:empty {
+  display: none;
+}
+
+.r2os-recovery-key {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-medium);
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+  padding: var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+}
