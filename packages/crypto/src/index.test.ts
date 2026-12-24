@@ -1,6 +1,25 @@
 import { expect, test } from "bun:test";
-import { name } from "./index.ts";
+import * as crypto from "./index.ts";
 
-test("exports its package name", () => {
-  expect(name).toBe("@r2os/crypto");
+test("the entry point exports the public API", () => {
+  for (const name of [
+    "seal",
+    "open",
+    "DecryptionError",
+    "xwingKeygen",
+    "deriveKeyFromPassphrase",
+    "wrapMasterKeyWithPassphrase",
+    "wrapMasterKeyForDevice",
+    "wrapMasterKeyWithRecoveryKey",
+    "wrapVaultKey",
+    "deriveVaultSubkeys",
+    "chunkId",
+    "encryptChunk",
+    "decryptChunk",
+    "splitIntoChunks",
+    "padmeLength",
+    "runBenchmark",
+  ]) {
+    expect(typeof (crypto as Record<string, unknown>)[name]).toBe("function");
+  }
 });
