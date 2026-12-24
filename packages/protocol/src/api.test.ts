@@ -1,0 +1,197 @@
+import { describe, expect, test } from "bun:test";
+import {
+  CommitConflictResponse,
+  CreateVaultRequest,
+  EnrollRequest,
+  EnrollResponse,
+  ErrorResponse,
+  GcRequest,
+  GcResponse,
+  GetDeviceResponse,
+  GetKeyringResponse,
+  HeadMessage,
+  KeyringConflictResponse,
+  LatestCheckpointResponse,
+  ListCheckpointsResponse,
+  ListCommitsQuery,
+  ListCommitsResponse,
+  ListVaultsResponse,
+  MissingChunksRequest,
+  MissingChunksResponse,
+  PushCommitRequest,
+  PushCommitResponse,
+  PutCheckpointResponse,
+  PutChunkResponse,
+  PutDeviceRequest,
+  PutKeyringRequest,
+  PutKeyringResponse,
+} from "./api.ts";
+import { MAX_COMMITS_PER_PAGE, MAX_IDS_PER_REQUEST } from "./constants.ts";
+import {
+  accepts,
+  bytes,
+  chunkA,
+  chunkB,
+  deviceId,
+  rejects,
+  vaultId,
+} from "./fixtures.test-helpers.ts";
+
+const keyring = {
+  v: 1,
+  kdf: { alg: "argon2id", m: 65536, t: 3, p: 1, salt: bytes },
+  wrappedMK: bytes,
+};
+const wrap = {
+  v: 1,
+  deviceId,
+  xwingPublicKey: bytes,
+  kemCiphertext: bytes,
+  wrappedMK: bytes,
+};
+const record = { v: 1, vaultId, encName: bytes, wrappedVK: bytes };
+
+test("ErrorResponse", () => {
+  accepts(ErrorResponse, { error: { code: "unauthorized", message: "no" } });
+  rejects(ErrorResponse, { error: "unauthorized" });
+  rejects(ErrorResponse, { error: { code: "", message: "" } });
+});
+
+describe("enroll", () => {
+  test("request is an admin secret or a pairing code", () => {
+    accepts(EnrollRequest, { kind: "admin", adminSecret: "s3cret" });
+    accepts(EnrollRequest, { kind: "pairing", pairingCode: "123-456" });
+    rejects(EnrollRequest, { kind: "admin", pairingCode: "123-456" });
+    rejects(EnrollRequest, { kind: "admin", adminSecret: "" });
+    rejects(EnrollRequest, { kind: "magic" });
+    rejects(EnrollRequest, { adminSecret: "s3cret" });
+  });
+
+  test("response", () => {
+    accepts(EnrollResponse, { deviceId, deviceToken: "tok" });
+    rejects(EnrollResponse, { deviceId, deviceToken: "" });
+    rejects(EnrollResponse, { deviceToken: "tok" });
+  });
+});
+
+describe("keyring", () => {
+  test("GET", () => {
+    accepts(GetKeyringResponse, { version: 0, keyring: null });
+    accepts(GetKeyringResponse, { version: 3, keyring });
+    rejects(GetKeyringResponse, { version: 3 });
+    rejects(GetKeyringResponse, { version: -1, keyring: null });
+    rejects(GetKeyringResponse, { version: 1, keyring: { v: 1 } });
+  });
+
+  test("PUT and its 409", () => {
+    accepts(PutKeyringRequest, { expectedVersion: 0, keyring });
+    rejects(PutKeyringRequest, { expectedVersion: 0, keyring: null });
+    rejects(PutKeyringRequest, { keyring });
+    accepts(PutKeyringResponse, { version: 1 });
+    accepts(KeyringConflictResponse, { version: 2 });
+    rejects(KeyringConflictResponse, { head: 2 });
+  });
+});
+
+test("devices", () => {
+  accepts(GetDeviceResponse, wrap);
+  accepts(PutDeviceRequest, wrap);
+  rejects(PutDeviceRequest, { ...wrap, wrappedMK: "" });
+});
+
+test("vaults", () => {
+  accepts(ListVaultsResponse, { vaults: [] });
+  accepts(ListVaultsResponse, { vaults: [record, record] });
+  rejects(ListVaultsResponse, { vaults: [{ vaultId }] });
+  accepts(CreateVaultRequest, record);
+  rejects(CreateVaultRequest, { ...record, wrappedVK: undefined });
+});
+
+describe("chunks", () => {
+  test("missing", () => {
+    accepts(MissingChunksRequest, { ids: [chunkA, chunkB] });
+    accepts(MissingChunksRequest, { ids: [] });
+    rejects(MissingChunksRequest, { ids: ["bad"] });
+    rejects(MissingChunksRequest, {
+      ids: Array(MAX_IDS_PER_REQUEST + 1).fill(chunkA),
+    });
+    accepts(MissingChunksResponse, { missing: [chunkB] });
+    rejects(MissingChunksResponse, { missing: "all" });
+  });
+
+  test("PUT", () => {
+    accepts(PutChunkResponse, { created: true });
+    accepts(PutChunkResponse, { created: false });
+    rejects(PutChunkResponse, { created: "yes" });
+  });
+});
+
+describe("commits", () => {
+  test("push, and the 409 {head}", () => {
+    accepts(PushCommitRequest, { baseSeq: 0, payload: bytes });
+    rejects(PushCommitRequest, { baseSeq: 0, payload: "" });
+    rejects(PushCommitRequest, { baseSeq: -1, payload: bytes });
+    rejects(PushCommitRequest, { payload: bytes });
+    accepts(PushCommitResponse, { seq: 1 });
+    rejects(PushCommitResponse, { seq: 0 });
+    accepts(CommitConflictResponse, { head: 7 });
+    accepts(CommitConflictResponse, { head: 0 });
+    rejects(CommitConflictResponse, { head: "7" });
+    rejects(CommitConflictResponse, {});
+  });
+
+  test("list query parses strings and applies defaults", () => {
+    expect(accepts(ListCommitsQuery, {})).toEqual({
+      after: 0,
+      limit: MAX_COMMITS_PER_PAGE,
+    });
+    expect(accepts(ListCommitsQuery, { after: "42", limit: "10" })).toEqual({
+      after: 42,
+      limit: 10,
+    });
+    for (const after of ["-1", "1.5", "abc", "", "01", "99999999999999999"]) {
+      rejects(ListCommitsQuery, { after });
+    }
+    rejects(ListCommitsQuery, { limit: "0" });
+    rejects(ListCommitsQuery, { limit: String(MAX_COMMITS_PER_PAGE + 1) });
+  });
+
+  test("list response", () => {
+    const stored = { seq: 1, deviceId, createdAt: 1, payload: bytes };
+    accepts(ListCommitsResponse, { commits: [], head: 0 });
+    accepts(ListCommitsResponse, { commits: [stored], head: 5 });
+    rejects(ListCommitsResponse, { commits: [{ ...stored, seq: 0 }], head: 5 });
+    rejects(ListCommitsResponse, {
+      commits: [{ ...stored, deviceId: undefined }],
+      head: 5,
+    });
+    rejects(ListCommitsResponse, { commits: [] });
+  });
+});
+
+test("checkpoints", () => {
+  const info = { seq: 500, size: 1234, createdAt: 1 };
+  accepts(PutCheckpointResponse, { seq: 500 });
+  accepts(ListCheckpointsResponse, { checkpoints: [info] });
+  accepts(LatestCheckpointResponse, { checkpoint: info });
+  accepts(LatestCheckpointResponse, { checkpoint: null });
+  rejects(LatestCheckpointResponse, {});
+  rejects(LatestCheckpointResponse, { checkpoint: { ...info, size: -1 } });
+});
+
+test("WebSocket {head} message", () => {
+  expect(accepts(HeadMessage, JSON.parse('{"head": 12}'))).toEqual({
+    head: 12,
+  });
+  rejects(HeadMessage, { head: -1 });
+  rejects(HeadMessage, { head: 1.5 });
+  rejects(HeadMessage, { seq: 1 });
+});
+
+test("gc", () => {
+  accepts(GcRequest, { chunks: [chunkA] });
+  rejects(GcRequest, { chunks: [] });
+  rejects(GcRequest, { chunks: [chunkA.toUpperCase()] });
+  accepts(GcResponse, { deleted: 0 });
+  rejects(GcResponse, { deleted: -1 });
+});

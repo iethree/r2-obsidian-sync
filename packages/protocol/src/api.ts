@@ -1,0 +1,224 @@
+// Request and response bodies of the v1 API (§5.1). Every route needs
+// `Authorization: Bearer <deviceToken>` except `POST /v1/enroll`. Chunk and
+// checkpoint bodies are raw encrypted envelopes (`application/octet-stream`),
+// so they have no schema here; everything else is JSON.
+
+import { z } from "zod";
+import { MAX_COMMITS_PER_PAGE, MAX_IDS_PER_REQUEST } from "./constants.ts";
+import { DeviceWrap, Keyring, VaultRecord } from "./objects.ts";
+import {
+  ByteSize,
+  ChunkId,
+  DeviceId,
+  NonEmptyBytes,
+  Seq,
+  Timestamp,
+} from "./primitives.ts";
+
+// --- Errors -----------------------------------------------------------------
+
+/** Body of every 4xx and 5xx response except the two 409s below. */
+export const ErrorResponse = z.object({
+  error: z.object({
+    code: z.string().min(1),
+    message: z.string(),
+  }),
+});
+export type ErrorResponse = z.infer<typeof ErrorResponse>;
+
+// --- POST /v1/enroll --------------------------------------------------------
+
+/**
+ * The first device enrols with `ADMIN_SECRET`; later devices use a one-time
+ * pairing code.
+ */
+export const EnrollRequest = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("admin"), adminSecret: z.string().min(1) }),
+  z.object({ kind: z.literal("pairing"), pairingCode: z.string().min(1) }),
+]);
+export type EnrollRequest = z.infer<typeof EnrollRequest>;
+
+/** The server picks the device ID. It stores only a hash of the token. */
+export const EnrollResponse = z.object({
+  deviceId: DeviceId,
+  deviceToken: z.string().min(1),
+});
+export type EnrollResponse = z.infer<typeof EnrollResponse>;
+
+// --- GET/PUT /v1/keyring ----------------------------------------------------
+
+/**
+ * `version` counts keyring writes and starts at 0, when there is no keyring
+ * yet. It is separate from the keyring's format version `v`.
+ */
+export const KeyringVersion = z.int().nonnegative();
+
+export const GetKeyringResponse = z.object({
+  version: KeyringVersion,
+  keyring: Keyring.nullable(),
+});
+export type GetKeyringResponse = z.infer<typeof GetKeyringResponse>;
+
+/** Succeeds only if the stored version equals `expectedVersion`. */
+export const PutKeyringRequest = z.object({
+  expectedVersion: KeyringVersion,
+  keyring: Keyring,
+});
+export type PutKeyringRequest = z.infer<typeof PutKeyringRequest>;
+
+/** 200: the new version. */
+export const PutKeyringResponse = z.object({ version: KeyringVersion });
+export type PutKeyringResponse = z.infer<typeof PutKeyringResponse>;
+
+/** 409: `expectedVersion` was stale; this is the stored version. */
+export const KeyringConflictResponse = z.object({ version: KeyringVersion });
+export type KeyringConflictResponse = z.infer<typeof KeyringConflictResponse>;
+
+// --- GET/PUT/DELETE /v1/devices/:id -----------------------------------------
+
+/** GET returns the wrap; 404 if there is none. */
+export const GetDeviceResponse = DeviceWrap;
+export type GetDeviceResponse = DeviceWrap;
+
+/** PUT body. Its `deviceId` must equal `:id`. 204 on success. */
+export const PutDeviceRequest = DeviceWrap;
+export type PutDeviceRequest = DeviceWrap;
+
+// DELETE has no body and returns 204. It revokes the device's token too.
+
+// --- GET/POST /v1/vaults ----------------------------------------------------
+
+export const ListVaultsResponse = z.object({ vaults: z.array(VaultRecord) });
+export type ListVaultsResponse = z.infer<typeof ListVaultsResponse>;
+
+/** POST body. 201 with the record; 409 if the vault ID exists. */
+export const CreateVaultRequest = VaultRecord;
+export type CreateVaultRequest = VaultRecord;
+export const CreateVaultResponse = VaultRecord;
+export type CreateVaultResponse = VaultRecord;
+
+// --- Chunks -----------------------------------------------------------------
+
+const ChunkIdList = z.array(ChunkId).max(MAX_IDS_PER_REQUEST);
+
+/** POST /v1/vaults/:v/chunks/missing */
+export const MissingChunksRequest = z.object({ ids: ChunkIdList });
+export type MissingChunksRequest = z.infer<typeof MissingChunksRequest>;
+
+/** The requested IDs that are not stored yet. */
+export const MissingChunksResponse = z.object({ missing: ChunkIdList });
+export type MissingChunksResponse = z.infer<typeof MissingChunksResponse>;
+
+/**
+ * PUT /v1/vaults/:v/chunks/:id takes the encrypted chunk as the body. Chunks
+ * are write-once: 201 with `created: true` if it was stored, 200 with
+ * `created: false` if it already existed. GET returns the bytes.
+ */
+export const PutChunkResponse = z.object({ created: z.boolean() });
+export type PutChunkResponse = z.infer<typeof PutChunkResponse>;
+
+// --- Commits ----------------------------------------------------------------
+
+/**
+ * POST /v1/vaults/:v/commits. `payload` is the encrypted {@link Commit}.
+ * Accepted only if `baseSeq` equals the current head.
+ */
+export const PushCommitRequest = z.object({
+  baseSeq: Seq,
+  payload: NonEmptyBytes,
+});
+export type PushCommitRequest = z.infer<typeof PushCommitRequest>;
+
+/** 201: the seq given to the commit (`baseSeq + 1`). */
+export const PushCommitResponse = z.object({ seq: Seq.min(1) });
+export type PushCommitResponse = z.infer<typeof PushCommitResponse>;
+
+/** 409: `baseSeq` was not the head. Pull, rebase and retry. */
+export const CommitConflictResponse = z.object({ head: Seq });
+export type CommitConflictResponse = z.infer<typeof CommitConflictResponse>;
+
+/** A decimal query parameter, parsed to a number. */
+const QueryInt = z
+  .string()
+  .regex(/^(0|[1-9][0-9]{0,15})$/, { message: "expected a decimal integer" })
+  .transform(Number);
+
+/**
+ * Query of GET /v1/vaults/:v/commits?after=&limit=. Values arrive as strings.
+ * `after` defaults to 0 (from the start); `limit` to {@link MAX_COMMITS_PER_PAGE}.
+ */
+export const ListCommitsQuery = z.object({
+  after: QueryInt.pipe(Seq).default(0),
+  limit: QueryInt.pipe(z.int().min(1).max(MAX_COMMITS_PER_PAGE)).default(
+    MAX_COMMITS_PER_PAGE,
+  ),
+});
+export type ListCommitsQuery = z.output<typeof ListCommitsQuery>;
+
+/** A commit as the server stores it. It sets `deviceId` from the token. */
+export const StoredCommit = z.object({
+  seq: Seq.min(1),
+  deviceId: DeviceId,
+  createdAt: Timestamp,
+  payload: NonEmptyBytes,
+});
+export type StoredCommit = z.infer<typeof StoredCommit>;
+
+/**
+ * Commits with seq greater than `after`, in order. If the last one is below
+ * `head`, there are more: ask again after it.
+ */
+export const ListCommitsResponse = z.object({
+  commits: z.array(StoredCommit).max(MAX_COMMITS_PER_PAGE),
+  head: Seq,
+});
+export type ListCommitsResponse = z.infer<typeof ListCommitsResponse>;
+
+// --- Checkpoints ------------------------------------------------------------
+
+/**
+ * PUT /v1/vaults/:v/checkpoints/:seq takes the encrypted {@link Checkpoint} as
+ * the body; `:seq` must not be above the head. Write-once like chunks: 201,
+ * or 409 if that seq already has a checkpoint. GET .../checkpoints/:seq
+ * returns the bytes.
+ */
+export const PutCheckpointResponse = z.object({ seq: Seq });
+export type PutCheckpointResponse = z.infer<typeof PutCheckpointResponse>;
+
+export const CheckpointInfo = z.object({
+  seq: Seq,
+  size: ByteSize,
+  createdAt: Timestamp,
+});
+export type CheckpointInfo = z.infer<typeof CheckpointInfo>;
+
+/** GET /v1/vaults/:v/checkpoints: every stored checkpoint, oldest first. */
+export const ListCheckpointsResponse = z.object({
+  checkpoints: z.array(CheckpointInfo),
+});
+export type ListCheckpointsResponse = z.infer<typeof ListCheckpointsResponse>;
+
+/** GET /v1/vaults/:v/checkpoints/latest; `null` if there is none yet. */
+export const LatestCheckpointResponse = z.object({
+  checkpoint: CheckpointInfo.nullable(),
+});
+export type LatestCheckpointResponse = z.infer<typeof LatestCheckpointResponse>;
+
+// --- GET /v1/vaults/:v/ws ---------------------------------------------------
+
+/** Sent on the WebSocket when the head changes, and once on connect. */
+export const HeadMessage = z.object({ head: Seq });
+export type HeadMessage = z.infer<typeof HeadMessage>;
+
+// --- POST /v1/vaults/:v/gc --------------------------------------------------
+
+/**
+ * Deletes the listed chunks. Needs the `X-R2OS-Admin-Secret` header as well as
+ * the device token.
+ */
+export const GcRequest = z.object({ chunks: ChunkIdList.min(1) });
+export type GcRequest = z.infer<typeof GcRequest>;
+
+/** How many of the listed chunks existed and were deleted. */
+export const GcResponse = z.object({ deleted: z.int().nonnegative() });
+export type GcResponse = z.infer<typeof GcResponse>;
