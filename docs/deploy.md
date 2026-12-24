@@ -117,9 +117,23 @@ bun run dev                      # wrangler dev, on http://localhost:8787
 `wrangler dev` keeps local R2 and Durable Object data in `.wrangler/`. Both
 `.dev.vars` and `.wrangler/` are git-ignored.
 
-## Coming later
+## Storage growth and cleanup
 
-Client-driven garbage collection and retention (plan §4.4, card #11) are not in
-the plugin yet. The Worker already has `POST /v1/vaults/:v/gc`, which needs the
-admin secret as well as a device token. Until card #11 lands, the plugin never
-deletes anything from the bucket, so the bucket only grows.
+By default the plugin keeps every version of every file, so the bucket only
+grows. To limit history, open the plugin's settings, find **History and
+cleanup**, and set **Keep history** to a number of days (**Days of history**).
+Then run **Clean up now**, or the **Clean up old versions** command.
+
+- Cleanup first shows a dry run: what it would prune and how many chunks it
+  would delete. It then asks for the admin secret. The secret is used only for
+  that run and is never stored. The Worker's `POST /v1/vaults/:v/gc` route
+  requires it as well as a device token.
+- It keeps every version from the last N days, plus each file as it was at the
+  cutoff. Older history is folded into a checkpoint at the cutoff. The server can
+  only prune the start of the log, so finer thinning (such as one version a day)
+  isn't available.
+- Run cleanup while your other devices are idle. A device that pushes while
+  cleanup runs could lose a chunk it reused.
+- Cleanup and the missing-chunk check send chunk IDs in batches of at most 1000,
+  because each ID costs the Worker one R2 call. That fits the Workers Free
+  plan's limit of 1000 subrequests per request.
