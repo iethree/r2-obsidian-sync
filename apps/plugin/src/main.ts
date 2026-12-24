@@ -35,15 +35,18 @@ import {
 import { statusView, type StatusView } from "./status.ts";
 import type { SyncEvent } from "./sync/engine.ts";
 import { SyncEngine } from "./sync/engine.ts";
+import type { GcOptions } from "./sync/gc.ts";
 import { HttpApiClient, type HttpTransport } from "./sync/http-api.ts";
 import { VersionHistory } from "./sync/history.ts";
 import { IndexedDbIndexStore } from "./sync/index-store.ts";
 import { requestUrlTransport } from "./transport.ts";
 import { ConflictsModal, type ConflictEntry } from "./ui/conflicts-modal.ts";
+import { GcModal } from "./ui/gc-modal.ts";
 import {
   type HistoryDeps,
   registerHistoryCommands,
 } from "./ui/history-modal.ts";
+import { retentionSection } from "./ui/retention-section.ts";
 import { SetupModal } from "./ui/setup-modal.ts";
 import { UnlockModal } from "./ui/unlock-modal.ts";
 import {
@@ -85,6 +88,7 @@ export default class R2SyncPlugin extends Plugin {
     for (const section of builtInSections(this)) {
       this.registerSettingsSection(section);
     }
+    this.registerSettingsSection(retentionSection(this));
 
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("mod-clickable");
@@ -118,6 +122,15 @@ export default class R2SyncPlugin extends Plugin {
       id: "setup",
       name: "Set up or change the synced vault",
       callback: () => this.openSetup(),
+    });
+    this.addCommand({
+      id: "clean-up",
+      name: "Clean up old versions",
+      checkCallback: (checking) => {
+        if (!this.unlocked) return false;
+        if (!checking) new GcModal(this.app, this).open();
+        return true;
+      },
     });
     this.addCommand({
       id: "show-conflicts",
@@ -233,6 +246,25 @@ export default class R2SyncPlugin extends Plugin {
     else this.sections.push(section);
   }
 
+  /**
+   * What GC needs, with its own copy of k_meta (the caller wipes it), or
+   * `null` while locked.
+   */
+  gcOptions(): GcOptions | null {
+    const current = this.current;
+    if (!current) return null;
+    const s = this.settings;
+    return {
+      api: new HttpApiClient({
+        baseUrl: s.serverUrl,
+        deviceToken: s.deviceToken,
+        transport: this.transport,
+      }),
+      keys: { meta: current.keys.meta.slice() },
+      vaultId: s.vaultId,
+    };
+  }
+
   rebuildExclusions(): void {
     this.isExcluded = exclusionFilter({
       configDir: this.app.vault.configDir,
@@ -321,6 +353,10 @@ export default class R2SyncPlugin extends Plugin {
             : `${event.path} was edited on another device after you deleted it; it was restored.`,
         );
       }
+    } else if (event.type === "reloaded") {
+      new Notice(
+        `Old history was cleaned up on the server, so sync caught up from the checkpoint at commit ${event.seq}.`,
+      );
     } else if (event.type === "rollback") {
       new Notice(
         `Sync stopped: the server reports fewer commits (${event.head}) than this device has seen (${event.highestSeq}). It may have lost data.`,
@@ -526,6 +562,7 @@ export default class R2SyncPlugin extends Plugin {
           maxWaitMs: s.debounceMaxWaitMs,
         },
         padme: s.padding,
+        checkpointInterval: s.checkpointInterval,
         isExcluded: (path) => this.isExcluded(path),
         // No conflictResolver: the engine's default applies (the three-way
         // text merge, else a conflict copy; plan §4.3). onSyncEvent reports it.

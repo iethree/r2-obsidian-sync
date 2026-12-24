@@ -51,9 +51,15 @@ are imported by relative path, because neither app's package exports them.
   directions; a rename chain carries the other device's edit of the old path.
 - A deleted file against a modified one: the modify wins, either way round.
 - A fresh device starts from the latest checkpoint after GC pruned every commit
-  before it, merges with a file it already had, and keeps syncing. Until the
-  engine writes checkpoints itself (card #11), the test builds one from a
-  device's index and uploads it through `PUT /checkpoints/:seq`.
+  before it, merges with a file it already had, and keeps syncing. The engine
+  wrote that checkpoint itself (every 5 commits in this test).
+- A device that fell behind gets 410 `commits_pruned` after GC (`planGc` and
+  `runGc` with the admin secret), reloads the engine's latest checkpoint, keeps
+  its offline edit and syncs on.
+- GC with a five-day retention deletes only the chunk of a dropped version. A
+  chunk that a kept version shares (deduplicated) survives, and so does the
+  chunk of a renamed file. Every chunk a stored commit or checkpoint uses is
+  still in R2, and fresh and existing devices keep syncing.
 - A device revoked with `DELETE /v1/devices/:id` gets 401 from every route,
   keeps its unsynced changes queued, and its pairing codes stop working. The
   other device carries on. (Rotating MK after a revocation is card #10.)

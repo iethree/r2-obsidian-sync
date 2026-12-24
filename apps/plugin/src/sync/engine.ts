@@ -20,7 +20,11 @@ import {
   FORMAT_VERSION,
   MAX_IDS_PER_REQUEST,
 } from "@r2os/protocol";
-import type { ApiClient } from "./api.ts";
+import { type ApiClient, isCommitsPruned } from "./api.ts";
+import {
+  CheckpointWriter,
+  DEFAULT_CHECKPOINT_INTERVAL,
+} from "./checkpoints.ts";
 import {
   decodeCheckpoint,
   decodeCommit,
@@ -86,6 +90,11 @@ export interface SyncEngineOptions {
   maxBatchBytes?: number;
   /** Most files in one commit. Default 500. */
   maxChangesPerCommit?: number;
+  /**
+   * Write a checkpoint every this many commits (plan §4.1). Default 500;
+   * 0 turns checkpoint writing off.
+   */
+  checkpointInterval?: number;
 }
 
 export type SyncEvent =
@@ -113,6 +122,13 @@ export type SyncEvent =
       kept: "local" | "remote";
     }
   | { type: "rollback"; head: number; highestSeq: number }
+  /** This device uploaded the checkpoint at `seq`. */
+  | { type: "checkpoint"; seq: number }
+  /**
+   * GC pruned commits this device had not pulled yet, so it caught up from
+   * the checkpoint at `seq` instead (after being at `fromSeq`).
+   */
+  | { type: "reloaded"; seq: number; fromSeq: number }
   | { type: "error"; error: unknown };
 
 /** The local file: its hash, and its bytes if the engine had to read them. */
@@ -143,8 +159,12 @@ const CHECKPOINT_DEVICE = "remote";
 
 export class SyncEngine {
   private readonly o: Required<
-    Omit<SyncEngineOptions, "debounce" | "conflictResolver">
+    Omit<
+      SyncEngineOptions,
+      "debounce" | "conflictResolver" | "checkpointInterval"
+    >
   > & { resolver: ConflictResolver };
+  private readonly checkpoints: CheckpointWriter;
   private readonly files = new Map<string, FileRecord>();
   private state: SyncState = { lastSeq: 0, highestSeq: 0 };
   private readonly queue: ChangeQueue;
@@ -179,6 +199,12 @@ export class SyncEngine {
       maxBatchBytes: options.maxBatchBytes ?? 32 * 1024 * 1024,
       maxChangesPerCommit: options.maxChangesPerCommit ?? 500,
     };
+    this.checkpoints = new CheckpointWriter({
+      api: options.api,
+      keys: options.keys,
+      vaultId: options.vaultId,
+      interval: options.checkpointInterval ?? DEFAULT_CHECKPOINT_INTERVAL,
+    });
     this.queue = new ChangeQueue(
       { ...DEFAULT_DEBOUNCE, ...options.debounce },
       this.o.clock,
@@ -286,7 +312,9 @@ export class SyncEngine {
     return this.mutex.run(async () => {
       if (this.halted) throw this.halted;
       try {
-        return await task();
+        const result = await task();
+        await this.writeCheckpoint();
+        return result;
       } catch (e) {
         if (e instanceof RollbackError && !this.halted) {
           this.halted = e;
@@ -299,6 +327,17 @@ export class SyncEngine {
         throw e;
       }
     });
+  }
+
+  /** Writes a checkpoint if `lastSeq` crossed a multiple of the interval. */
+  private async writeCheckpoint(): Promise<void> {
+    try {
+      const seq = await this.checkpoints.maybeWrite(this.state.lastSeq);
+      if (seq !== null) this.emit({ type: "checkpoint", seq });
+    } catch (error) {
+      // Not fatal: the commits are safe, and the next sync tries again.
+      this.emit({ type: "error", error });
+    }
   }
 
   private onQueueDue(): void {
@@ -499,10 +538,18 @@ export class SyncEngine {
     if (this.state.lastSeq === 0) await this.loadCheckpoint();
     let applied = 0;
     for (;;) {
-      const page = await this.o.api.listCommits(
-        this.o.vaultId,
-        this.state.lastSeq,
-      );
+      let page;
+      try {
+        page = await this.o.api.listCommits(this.o.vaultId, this.state.lastSeq);
+      } catch (e) {
+        if (!isCommitsPruned(e)) throw e;
+        // GC pruned commits this device still needs: catch up from the
+        // latest checkpoint. Each reload moves lastSeq forward, so this ends.
+        const fromSeq = this.state.lastSeq;
+        const seq = await this.loadCheckpoint(true);
+        this.emit({ type: "reloaded", seq, fromSeq });
+        continue;
+      }
       this.observeHead(page.head);
       for (const stored of page.commits) {
         if (stored.seq !== this.state.lastSeq + 1) {
@@ -522,11 +569,23 @@ export class SyncEngine {
     }
   }
 
-  /** A fresh device starts from the latest checkpoint, if there is one. */
-  private async loadCheckpoint(): Promise<void> {
+  /**
+   * Applies the latest checkpoint, if there is one, and returns its seq. A
+   * fresh device starts this way. So does a device that fell behind a GC
+   * (`required`): its index is reconciled with the checkpoint as if the
+   * commits in between had been applied. A synced path missing from the
+   * checkpoint is a remote delete, and every file in it a remote put, each
+   * with the usual conflict rules, so changes not yet pushed survive.
+   */
+  private async loadCheckpoint(required = false): Promise<number> {
     const { api, keys, vaultId } = this.o;
     const info = await api.latestCheckpoint(vaultId);
-    if (!info || info.seq === 0) return;
+    if (!info || info.seq <= this.state.lastSeq) {
+      if (!required) return this.state.lastSeq;
+      throw new ProtocolError(
+        `commits after ${this.state.lastSeq} were pruned, but there is no later checkpoint`,
+      );
+    }
     const envelope = await api.getCheckpoint(vaultId, info.seq);
     const checkpoint = decodeCheckpoint(keys, vaultId, info.seq, envelope);
     const origin: Origin = {
@@ -534,12 +593,17 @@ export class SyncEngine {
       deviceId: CHECKPOINT_DEVICE,
       ts: this.o.clock.now(),
     };
+    const gone = [...this.files.values()].filter(
+      (r) => r.syncedSha256 !== null && !(r.path in checkpoint.files),
+    );
+    for (const r of gone) await this.applyDelete(r.path, origin);
     for (const [path, f] of Object.entries(checkpoint.files)) {
       await this.applyPut(path, { ...f, seq: checkpoint.seq }, origin);
     }
     this.state.lastSeq = checkpoint.seq;
     this.state.highestSeq = Math.max(this.state.highestSeq, checkpoint.seq);
     await this.persist();
+    return checkpoint.seq;
   }
 
   private async applyCommit(seq: number, commit: Commit): Promise<void> {

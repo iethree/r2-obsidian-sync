@@ -22,6 +22,8 @@ export interface DeviceOptions {
   clock: ManualClock;
   /** Files already on the device before it first syncs. */
   files?: MemoryVault;
+  /** Commits between the engine's checkpoints; the engine's default if unset. */
+  checkpointInterval?: number;
 }
 
 export class Device {
@@ -59,6 +61,7 @@ export class Device {
       api,
       index: new MemoryIndexStore(),
       clock: options.clock,
+      checkpointInterval: options.checkpointInterval,
     });
     return new Device(options.account, vault, engine, api);
   }

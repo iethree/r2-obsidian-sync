@@ -3,13 +3,16 @@
  * See README.md in this folder.
  */
 export * from "./api.ts";
+export * from "./checkpoints.ts";
 export * from "./codec.ts";
 export * from "./conflict.ts";
 export * from "./engine.ts";
 export * from "./errors.ts";
+export * from "./gc.ts";
 export * from "./history.ts";
 export * from "./http-api.ts";
 export * from "./index-store.ts";
 export * from "./merge.ts";
 export * from "./queue.ts";
+export * from "./snapshot.ts";
 export * from "./types.ts";

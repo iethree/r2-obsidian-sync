@@ -3,6 +3,8 @@
 
 import type {
   CheckpointInfo,
+  GcRequest,
+  GcResponse,
   ListCommitsResponse,
   PushCommitRequest,
   PutChunkResponse,
@@ -46,6 +48,25 @@ export interface ApiClient {
   ): Promise<void>;
 }
 
+/**
+ * The routes garbage collection needs on top of {@link ApiClient} (plan §4.4).
+ * Only `gc.ts` uses them.
+ */
+export interface GcApiClient extends ApiClient {
+  /** `GET /v1/vaults/:v/checkpoints`: every stored checkpoint, oldest first. */
+  listCheckpoints(vaultId: string): Promise<CheckpointInfo[]>;
+  /**
+   * `POST /v1/vaults/:v/gc` with the admin secret. At most
+   * `MAX_IDS_PER_REQUEST` chunk IDs; `pruneBefore` must be the seq of a
+   * stored checkpoint (otherwise 409 `no_checkpoint`).
+   */
+  gc(
+    vaultId: string,
+    request: GcRequest,
+    adminSecret: string,
+  ): Promise<GcResponse>;
+}
+
 /** A non-2xx response other than the commit 409. */
 export class ApiError extends Error {
   constructor(
@@ -56,4 +77,15 @@ export class ApiError extends Error {
     super(`${status} ${code}: ${message}`);
     this.name = "ApiError";
   }
+}
+
+/**
+ * True for the 410 `commits_pruned` that `GET /commits` returns once GC has
+ * pruned commits the caller still needs. The fix is to start again from the
+ * latest checkpoint.
+ */
+export function isCommitsPruned(e: unknown): boolean {
+  return (
+    e instanceof ApiError && e.status === 410 && e.code === "commits_pruned"
+  );
 }

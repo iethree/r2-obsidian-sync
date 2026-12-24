@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ApiError } from "./api.ts";
+import { ApiError, isCommitsPruned } from "./api.ts";
 import {
   HttpApiClient,
   type HttpRequest,
@@ -86,4 +86,47 @@ test("rejects malformed responses", async () => {
   await expect(api.latestCheckpoint(vaultId)).rejects.toMatchObject({
     code: "bad_response",
   });
+});
+
+test("GC sends the admin secret header; listCheckpoints parses the list", async () => {
+  const { api, requests } = client((req) =>
+    req.url.endsWith("/gc")
+      ? {
+          status: 200,
+          body: encode({ deleted: 1, prunedCommits: 2, prunedCheckpoints: 0 }),
+        }
+      : {
+          status: 200,
+          body: encode({ checkpoints: [{ seq: 5, size: 10, createdAt: 1 }] }),
+        },
+  );
+  expect(
+    await api.gc(vaultId, { chunks: [chunk], pruneBefore: 5 }, "s3cret"),
+  ).toEqual({ deleted: 1, prunedCommits: 2, prunedCheckpoints: 0 });
+  expect(requests[0]).toEqual({
+    method: "POST",
+    url: `https://sync.example/v1/vaults/${vaultId}/gc`,
+    headers: {
+      "X-R2OS-Admin-Secret": "s3cret",
+      Authorization: "Bearer tok",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ chunks: [chunk], pruneBefore: 5 }),
+  });
+  expect(await api.listCheckpoints(vaultId)).toEqual([
+    { seq: 5, size: 10, createdAt: 1 },
+  ]);
+  expect(requests[1]?.url).toBe(
+    `https://sync.example/v1/vaults/${vaultId}/checkpoints`,
+  );
+});
+
+test("a 410 commits_pruned is recognisable", async () => {
+  const { api } = client(() => ({
+    status: 410,
+    body: encode({ error: { code: "commits_pruned", message: "pruned" } }),
+  }));
+  const error = await api.listCommits(vaultId, 0).catch((e) => e);
+  expect(isCommitsPruned(error)).toBe(true);
+  expect(isCommitsPruned(new ApiError(410, "seq_pruned", ""))).toBe(false);
 });

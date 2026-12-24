@@ -2,6 +2,8 @@
 // copy, which is how one account syncs several vaults. data.json holds the
 // device token, so the plugin's folder is never synced; it never holds keys.
 
+import { DEFAULT_CHECKPOINT_INTERVAL } from "./sync/checkpoints.ts";
+import type { RetentionPolicy } from "./sync/gc.ts";
 import { DEFAULT_DEBOUNCE } from "./sync/queue.ts";
 
 export interface PluginSettings {
@@ -31,6 +33,14 @@ export interface PluginSettings {
   syncConfig: boolean;
   /** Pad chunks to Padmé lengths (plan §3.5). */
   padding: boolean;
+  /** The engine writes a checkpoint every this many commits (plan §4.1). */
+  checkpointInterval: number;
+  /**
+   * What GC keeps (plan §4.4): every version (`all`, the default) or every
+   * version from the last `retentionDays` days (`days`).
+   */
+  retentionMode: RetentionPolicy["mode"];
+  retentionDays: number;
 }
 
 export const DEFAULT_SETTINGS: Readonly<PluginSettings> = Object.freeze({
@@ -46,7 +56,19 @@ export const DEFAULT_SETTINGS: Readonly<PluginSettings> = Object.freeze({
   excludePatterns: [],
   syncConfig: false,
   padding: false,
+  checkpointInterval: DEFAULT_CHECKPOINT_INTERVAL,
+  retentionMode: "all",
+  retentionDays: 30,
 });
+
+/** Bounds for the checkpoint interval, in commits. */
+export const CHECKPOINT_INTERVAL_LIMITS = Object.freeze({
+  min: 10,
+  max: 100_000,
+});
+
+/** Bounds for `retentionDays`. */
+export const RETENTION_DAYS_LIMITS = Object.freeze({ min: 1, max: 3650 });
 
 /** Bounds for the debounce settings, in milliseconds. */
 export const DEBOUNCE_LIMITS = Object.freeze({
@@ -88,7 +110,27 @@ export function loadSettings(data: unknown): PluginSettings {
     DEBOUNCE_LIMITS.maxWait,
     DEFAULT_SETTINGS.debounceMaxWaitMs,
   );
+  out.checkpointInterval = clamp(
+    out.checkpointInterval,
+    CHECKPOINT_INTERVAL_LIMITS,
+    DEFAULT_SETTINGS.checkpointInterval,
+  );
+  if (out.retentionMode !== "all" && out.retentionMode !== "days") {
+    out.retentionMode = DEFAULT_SETTINGS.retentionMode;
+  }
+  out.retentionDays = clamp(
+    out.retentionDays,
+    RETENTION_DAYS_LIMITS,
+    DEFAULT_SETTINGS.retentionDays,
+  );
   return out;
+}
+
+/** The retention policy the settings describe. */
+export function retentionPolicy(s: PluginSettings): RetentionPolicy {
+  return s.retentionMode === "days"
+    ? { mode: "days", days: s.retentionDays }
+    : { mode: "all" };
 }
 
 /** True once the device is enrolled and connected to a remote vault. */

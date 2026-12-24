@@ -1,13 +1,17 @@
 // An in-memory stand-in for the Worker's vault routes, following plan §5.1:
 // write-once chunks, compare-and-append commits (409 with the head on a stale
-// `baseSeq`), paged commit listing and write-once checkpoints. Requests are
+// `baseSeq`), paged commit listing, write-once checkpoints and GC (pruning,
+// with 410 `commits_pruned` for pruned ranges). Requests are
 // validated with the protocol schemas. `client()` gives an ApiClient for one
 // device; `transport()` serves the same logic over HTTP for HttpApiClient.
 
 import {
+  ADMIN_SECRET_HEADER,
   type CheckpointInfo,
   ChunkId,
   ErrorResponse,
+  GcRequest,
+  type GcResponse,
   ListCommitsQuery,
   type ListCommitsResponse,
   MAX_CHUNK_OBJECT_BYTES,
@@ -17,13 +21,15 @@ import {
   type StoredCommit,
   VaultId,
 } from "@r2os/protocol";
-import { type ApiClient, ApiError, type PushCommitResult } from "../api.ts";
+import { ApiError, type GcApiClient, type PushCommitResult } from "../api.ts";
 import type { HttpRequest, HttpResponse, HttpTransport } from "../http-api.ts";
 
 interface VaultState {
   chunks: Map<string, Uint8Array>;
   commits: StoredCommit[];
   checkpoints: Map<number, { bytes: Uint8Array; createdAt: number }>;
+  /** Commits and checkpoints below this seq were pruned. */
+  prunedBefore: number;
 }
 
 export interface FakeServerStats {
@@ -52,6 +58,8 @@ export class FakeServer {
     ((vaultId: string, deviceId: string) => void | Promise<void>) | undefined;
   /** Page size of `listCommits` when the client does not ask for one. */
   pageSize = 1000;
+  /** What `gc` wants in its admin secret argument or header. */
+  adminSecret = "admin secret";
 
   constructor(private readonly clock: { now(): number } = Date) {}
 
@@ -59,12 +67,22 @@ export class FakeServer {
     return this.vault(vaultId).commits.length;
   }
 
+  /** The commits still stored (GC prunes the ones below `prunedBefore`). */
   commits(vaultId: string): StoredCommit[] {
-    return [...this.vault(vaultId).commits];
+    const vault = this.vault(vaultId);
+    return vault.commits.filter((c) => c.seq >= vault.prunedBefore);
   }
 
   chunkCount(vaultId: string): number {
     return this.vault(vaultId).chunks.size;
+  }
+
+  hasChunk(vaultId: string, id: string): boolean {
+    return this.vault(vaultId).chunks.has(id);
+  }
+
+  chunkIds(vaultId: string): string[] {
+    return [...this.vault(vaultId).chunks.keys()];
   }
 
   /** Forgets every commit after `seq`, as a malicious or broken server might. */
@@ -72,7 +90,7 @@ export class FakeServer {
     this.vault(vaultId).commits.length = seq;
   }
 
-  client(deviceId: string): ApiClient {
+  client(deviceId: string): GcApiClient {
     return {
       missingChunks: async (v, ids) => this.missingChunks(v, ids),
       putChunk: async (v, id, body) => this.putChunk(v, id, body),
@@ -82,6 +100,8 @@ export class FakeServer {
       latestCheckpoint: async (v) => this.latestCheckpoint(v),
       getCheckpoint: async (v, seq) => this.getCheckpoint(v, seq),
       putCheckpoint: async (v, seq, body) => this.putCheckpoint(v, seq, body),
+      listCheckpoints: async (v) => this.listCheckpoints(v),
+      gc: async (v, req, secret) => this.gc(v, req, secret),
     };
   }
 
@@ -157,6 +177,9 @@ export class FakeServer {
     this.stats.listCommits++;
     validate(Seq, after);
     const vault = this.vault(vaultId);
+    if (after + 1 < vault.prunedBefore) {
+      throw new ApiError(410, "commits_pruned", "commits were pruned");
+    }
     const n = Math.min(limit ?? this.pageSize, this.pageSize);
     return {
       commits: vault.commits.filter((c) => c.seq > after).slice(0, n),
@@ -165,12 +188,18 @@ export class FakeServer {
   }
 
   latestCheckpoint(vaultId: string): CheckpointInfo | null {
+    return this.listCheckpoints(vaultId).at(-1) ?? null;
+  }
+
+  listCheckpoints(vaultId: string): CheckpointInfo[] {
     const vault = this.vault(vaultId);
-    const seqs = [...vault.checkpoints.keys()].sort((a, b) => a - b);
-    const seq = seqs.at(-1);
-    if (seq === undefined) return null;
-    const cp = vault.checkpoints.get(seq)!;
-    return { seq, size: cp.bytes.length, createdAt: cp.createdAt };
+    return [...vault.checkpoints.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([seq, cp]) => ({
+        seq,
+        size: cp.bytes.length,
+        createdAt: cp.createdAt,
+      }));
   }
 
   getCheckpoint(vaultId: string, seq: number): Uint8Array {
@@ -185,6 +214,9 @@ export class FakeServer {
     if (seq > vault.commits.length) {
       throw new ApiError(400, "bad_request", "checkpoint above head");
     }
+    if (seq < vault.prunedBefore) {
+      throw new ApiError(410, "seq_pruned", "seq was pruned");
+    }
     if (vault.checkpoints.has(seq)) {
       throw new ApiError(409, "exists", "checkpoint exists");
     }
@@ -192,6 +224,40 @@ export class FakeServer {
       bytes: body.slice(),
       createdAt: this.clock.now(),
     });
+  }
+
+  /** The GC log, one entry per call, for tests. */
+  readonly gcRequests: GcRequest[] = [];
+
+  gc(vaultId: string, request: unknown, adminSecret: string): GcResponse {
+    if (adminSecret !== this.adminSecret) {
+      throw new ApiError(403, "invalid_admin_secret", "wrong admin secret");
+    }
+    const req = validate(GcRequest, request);
+    this.gcRequests.push(req);
+    const vault = this.vault(vaultId);
+    let prunedCommits = 0;
+    let prunedCheckpoints = 0;
+    if (req.pruneBefore !== undefined) {
+      if (!vault.checkpoints.has(req.pruneBefore)) {
+        throw new ApiError(409, "no_checkpoint", "no checkpoint there");
+      }
+      prunedCommits = vault.commits.filter(
+        (c) => c.seq >= vault.prunedBefore && c.seq < req.pruneBefore!,
+      ).length;
+      for (const seq of [...vault.checkpoints.keys()]) {
+        if (seq < req.pruneBefore) {
+          vault.checkpoints.delete(seq);
+          prunedCheckpoints++;
+        }
+      }
+      vault.prunedBefore = Math.max(vault.prunedBefore, req.pruneBefore);
+    }
+    let deleted = 0;
+    for (const id of new Set(req.chunks)) {
+      if (vault.chunks.delete(id)) deleted++;
+    }
+    return { deleted, prunedCommits, prunedCheckpoints };
   }
 
   // --- HTTP -------------------------------------------------------------
@@ -257,6 +323,13 @@ export class FakeServer {
       );
       return json(200, this.listCommits(vaultId, q.after, q.limit));
     }
+    if (route === "GET checkpoints") {
+      return json(200, { checkpoints: this.listCheckpoints(vaultId) });
+    }
+    if (route === "POST gc") {
+      const secret = req.headers[ADMIN_SECRET_HEADER] ?? "";
+      return json(200, this.gc(vaultId, body(), secret));
+    }
     if (route === "GET checkpoints/latest") {
       return json(200, { checkpoint: this.latestCheckpoint(vaultId) });
     }
@@ -275,7 +348,12 @@ export class FakeServer {
     validate(VaultId, vaultId);
     let v = this.vaults.get(vaultId);
     if (!v) {
-      v = { chunks: new Map(), commits: [], checkpoints: new Map() };
+      v = {
+        chunks: new Map(),
+        commits: [],
+        checkpoints: new Map(),
+        prunedBefore: 0,
+      };
       this.vaults.set(vaultId, v);
     }
     return v;

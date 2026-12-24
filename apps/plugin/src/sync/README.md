@@ -1,7 +1,7 @@
 # Sync engine
 
 The sync engine from [docs/technical-plan.md](../../../../docs/technical-plan.md)
-§4.1 to §4.3, §6.2 and §6.3. It has no dependency on Obsidian, Node or Bun
+§4.1 to §4.4, §6.2 and §6.3. It has no dependency on Obsidian, Node or Bun
 (`portable.test.ts` enforces this), so tests run it against an in-memory vault
 and a fake server.
 
@@ -19,6 +19,9 @@ and a fake server.
 | `conflict.ts`    | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
 | `merge.ts`       | `mergeResolver`: the default, a three-way merge for text files                       |
 | `history.ts`     | `VersionHistory`: versions and deleted files from the log; `restoreVersion`          |
+| `snapshot.ts`    | The server log as data: decrypted commits, files folded from a checkpoint            |
+| `checkpoints.ts` | `CheckpointWriter`: a checkpoint every N commits                                     |
+| `gc.ts`          | Retention policies, `planGc` (the dry run) and `runGc`                               |
 | `testing/`       | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
 
 ## Wiring it up
@@ -61,6 +64,14 @@ Then it pages through `GET /commits?after=lastSeq`, checks the seqs are
 contiguous, decrypts each commit and applies it through the `VaultAdapter`. The
 index and `lastSeq` are written after each commit. Applying a commit twice is
 harmless, because a put whose content is already there only updates the index.
+
+**Behind a GC.** If GC pruned commits the device has not pulled, `GET
+/commits` answers 410 `commits_pruned`. The engine then loads the latest
+checkpoint as if it had applied the commits in between: a synced path missing
+from the checkpoint is a remote delete, and each file in it is a remote put,
+with the conflict rules below. Unpushed changes survive. The base version of a
+local edit is usually gone by then, so a text edit that both sides made
+becomes a conflict copy instead of a merge. A `reloaded` event tells the UI.
 
 **Echo suppression.** Before each write, delete or rename the engine records the
 path and the hash it is writing. When the vault event for it arrives, the
@@ -139,3 +150,50 @@ current one. A file already at the path is pushed first, so unsynced edits
 stay in history; if they cannot be pushed it throws `UnsyncedChangesError` and
 writes nothing. `restoreDeleted` restores a deleted file to its old path, or
 to `name (restored).ext` if another file took it.
+
+## Checkpoints and GC
+
+Plan §4.1 and §4.4.
+
+**Checkpoints.** After each push, pull or scan, `CheckpointWriter` checks
+whether `lastSeq` crossed a multiple of `checkpointInterval` (default 500; 0
+turns writing off). If it did, the writer fetches the latest checkpoint, folds
+the commits after it up to that multiple, and uploads the result. The fold
+uses only the server's log (`snapshot.ts`), not this device's index, so paths
+this device excludes are still in the checkpoint. Devices that cross the same
+multiple race for the same seq; the loser's 409 is ignored. A failure emits an
+`error` event and the next sync tries again. Nothing is requested until
+`lastSeq` reaches a multiple.
+
+**Retention.** `{mode: "all"}` (the default) keeps every version, so GC
+deletes nothing. `{mode: "days", days}` keeps every version from the last
+`days` days, judged by the server's `createdAt`, plus the vault as it was at
+the cutoff. The server prunes only a prefix of the log, and only up to a
+stored checkpoint. Thinning inside the kept range (say, one version a day)
+would leave commits that point at deleted chunks, and a lagging device would
+fail when it replays them. So older history collapses into the checkpoint at
+the cutoff.
+
+**GC.** `planGc` reads the log: everything from seq 0, or after a 410 the
+oldest checkpoint and the commits after it. Every chunk those use is a
+candidate. `pruneBefore` is the seq just before the first commit inside the
+window, or the head if every commit is older. The chunks still in use are
+those of the vault at `pruneBefore` and of every put after it. The other
+candidates are deleted. The plan is the dry run, and the UI shows it.
+`runGc` then:
+
+1. re-reads the log after the plan's head and keeps any chunk a newer commit
+   uses;
+2. uploads the checkpoint at `pruneBefore` if none is stored there;
+3. calls `POST /gc` with `pruneBefore` and the first 1000 chunk IDs, then the
+   remaining IDs in batches of 1000.
+
+Pruning goes first. If a later batch fails, the leftover chunks only cost
+storage, whereas chunks deleted from commits still in the log would break
+replays. The admin secret is an argument and is never stored.
+
+Limits: a chunk from a push that never committed is not in any commit, so GC
+cannot find it. A device that pushes during GC could commit a reference to a
+chunk being deleted, because it skips uploading chunks the server still has.
+The re-read narrows that window but cannot close it, so run GC while other
+devices are idle.

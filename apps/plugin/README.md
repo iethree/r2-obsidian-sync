@@ -25,22 +25,23 @@ package's build script and fails if the bundle requires anything other than
 The Obsidian-free modules have tests. The modules that import `obsidian` at
 runtime only connect those modules to Obsidian.
 
-| File               | What it holds                                                                   |
-| ------------------ | ------------------------------------------------------------------------------- |
-| `main.ts`          | The `Plugin`: events, timers, commands, status bar, unlock and lock             |
-| `session.ts`       | `SyncSession`: the engine plus the push and pull triggers (§6.2, §6.3)          |
-| `account.ts`       | Enrolment, creating and unlocking the account, the vault registry (§6.1)        |
-| `keyring.ts`       | Converts the keyring between crypto's raw-byte wraps and protocol's JSON        |
-| `vault-adapter.ts` | The engine's `VaultAdapter` over `app.vault`, `fileManager` and `vault.adapter` |
-| `transport.ts`     | The engine's `HttpTransport` over `requestUrl`                                  |
-| `head-socket.ts`   | The head-notification WebSocket, with reconnects and pings                      |
-| `exclusions.ts`    | The `isExcluded` filter (§6.4)                                                  |
-| `unlock-store.ts`  | Remembering the unlock in Obsidian's secret storage                             |
-| `status.ts`        | What the status bar shows                                                       |
-| `settings.ts`      | `data.json`: defaults and validation                                            |
-| `settings-tab.ts`  | The settings tab, built from sections                                           |
-| `text-diff.ts`     | Text detection and line diffs for the file history modal                        |
-| `ui/`              | The setup, unlock, conflicts and file history modals                            |
+| File               | What it holds                                                                     |
+| ------------------ | --------------------------------------------------------------------------------- |
+| `main.ts`          | The `Plugin`: events, timers, commands, status bar, unlock and lock               |
+| `session.ts`       | `SyncSession`: the engine plus the push and pull triggers (§6.2, §6.3)            |
+| `account.ts`       | Enrolment, creating and unlocking the account, the vault registry (§6.1)          |
+| `keyring.ts`       | Converts the keyring between crypto's raw-byte wraps and protocol's JSON          |
+| `vault-adapter.ts` | The engine's `VaultAdapter` over `app.vault`, `fileManager` and `vault.adapter`   |
+| `transport.ts`     | The engine's `HttpTransport` over `requestUrl`                                    |
+| `head-socket.ts`   | The head-notification WebSocket, with reconnects and pings                        |
+| `exclusions.ts`    | The `isExcluded` filter (§6.4)                                                    |
+| `unlock-store.ts`  | Remembering the unlock in Obsidian's secret storage                               |
+| `status.ts`        | What the status bar shows                                                         |
+| `settings.ts`      | `data.json`: defaults and validation                                              |
+| `settings-tab.ts`  | The settings tab, built from sections                                             |
+| `text-diff.ts`     | Text detection and line diffs for the file history modal                          |
+| `gc-summary.ts`    | The text of the cleanup (GC) dry run and result                                   |
+| `ui/`              | The setup, unlock, conflicts, file history and cleanup modals; retention settings |
 
 ## Behaviour
 
@@ -74,6 +75,12 @@ runtime only connect those modules to Obsidian.
   lists files deleted and not recreated, and restores the last version of
   the chosen one to its old path, or to `name (restored).ext` if that path is
   taken.
+- **History and cleanup** (`ui/retention-section.ts`, `ui/gc-modal.ts`): the
+  checkpoint interval (default 500 commits), the retention policy (every
+  version, the default, or every version from the last N days) and the
+  "Clean up old versions" command. The command shows a dry run first.
+  Deleting asks for the server's admin secret, which lives only in the
+  modal and is never saved. See `src/sync/README.md` for how GC works.
 
 ## Extension points
 

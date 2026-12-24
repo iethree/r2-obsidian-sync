@@ -4,6 +4,7 @@ import {
   isConfigured,
   isEnrolled,
   loadSettings,
+  retentionPolicy,
 } from "./settings.ts";
 
 test("defaults: config sync and padding off, 2 s / 30 s debounce", () => {
@@ -60,4 +61,24 @@ test("isEnrolled and isConfigured", () => {
   expect(isEnrolled(enrolled)).toBe(true);
   expect(isConfigured(enrolled)).toBe(false);
   expect(isConfigured({ ...enrolled, vaultId: "v" })).toBe(true);
+});
+
+test("retention: every version by default; checkpoints every 500 commits", () => {
+  const s = loadSettings(null);
+  expect(retentionPolicy(s)).toEqual({ mode: "all" });
+  expect(s.checkpointInterval).toBe(500);
+  expect(
+    retentionPolicy(loadSettings({ retentionMode: "days", retentionDays: 7 })),
+  ).toEqual({ mode: "days", days: 7 });
+});
+
+test("retention: unknown modes fall back, numbers are clamped", () => {
+  const s = loadSettings({
+    retentionMode: "some",
+    retentionDays: 0,
+    checkpointInterval: 1e9,
+  });
+  expect(s.retentionMode).toBe("all");
+  expect(s.retentionDays).toBe(1);
+  expect(s.checkpointInterval).toBe(100_000);
 });

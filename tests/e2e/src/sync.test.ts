@@ -2,20 +2,34 @@
 // with an in-memory vault and index, against the real Worker (routes,
 // AccountDO, VaultDO) in process. See ../README.md.
 
-import { beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setSystemTime,
+  test,
+} from "bun:test";
+import { chunkId } from "@r2os/crypto";
 import {
   ADMIN_SECRET_HEADER,
   base64UrlToBytes,
-  type Checkpoint,
+  chunkKey,
+  chunksPrefix,
   GcResponse,
   routes,
 } from "@r2os/protocol";
 import { ApiError } from "../../../apps/plugin/src/sync/api.ts";
 import {
+  decodeCheckpoint,
   decodeCommit,
-  encodeCheckpoint,
   sha256Hex,
 } from "../../../apps/plugin/src/sync/codec.ts";
+import {
+  type GcOptions,
+  planGc,
+  runGc,
+} from "../../../apps/plugin/src/sync/gc.ts";
 import { ManualClock } from "../../../apps/plugin/src/sync/testing/manual-clock.ts";
 import { MemoryVault } from "../../../apps/plugin/src/sync/testing/memory-vault.ts";
 import {
@@ -58,18 +72,26 @@ interface Setup {
 /** Enrols a device by pairing with `existing` and opens the vault. */
 async function addDevice(
   existing: EnrolledDevice,
-  options: { files?: MemoryVault } = {},
+  options: { files?: MemoryVault; checkpointInterval?: number } = {},
 ): Promise<Device> {
   const account = await pairDevice(worker, existing, PASSPHRASE);
   const vault = await openVault(account, VAULT_NAME);
   return Device.create({ worker, account, vault, clock, ...options });
 }
 
-async function twoDevices(): Promise<Setup> {
+async function twoDevices(
+  options: { checkpointInterval?: number } = {},
+): Promise<Setup> {
   const first = await createAccount(worker, PASSPHRASE);
   const vault = await createVault(first, VAULT_NAME);
-  const a = await Device.create({ worker, account: first, vault, clock });
-  const b = await addDevice(first);
+  const a = await Device.create({
+    worker,
+    account: first,
+    vault,
+    clock,
+    ...options,
+  });
+  const b = await addDevice(first, options);
   return { a, b, vault };
 }
 
@@ -329,7 +351,8 @@ describe("two devices", () => {
 
 describe("a fresh device", () => {
   test("starts from the latest checkpoint after GC pruned the log before it", async () => {
-    const s = await twoDevices();
+    // The engine writes a checkpoint every 5 commits.
+    const s = await twoDevices({ checkpointInterval: 5 });
     const { a, vault } = s;
     for (let i = 0; i < 4; i++) {
       await a.write(`n${i}.md`, `note ${i}`);
@@ -339,24 +362,14 @@ describe("a fresh device", () => {
     await a.vault.rename("n1.md", "renamed.md");
     await a.sync();
 
-    // Engine checkpoint writing comes with card #11; until then, build the
-    // checkpoint from a's index and upload it through the API.
     const seq = await worker.head(vault.vaultId);
-    const files: Checkpoint["files"] = {};
-    for (const path of await a.vault.list()) {
-      const r = a.engine.record(path)!;
-      files[path] = {
-        chunks: r.syncedChunks,
-        size: r.syncedSize,
-        sha256: r.syncedSha256!,
-        mtime: r.syncedMtime,
-      };
-    }
-    await a.api.putCheckpoint(
-      vault.vaultId,
-      seq,
-      encodeCheckpoint(vault.keys, vault.vaultId, { v: 1, seq, files }),
-    );
+    expect(seq).toBe(5);
+    expect(a.events).toContainEqual({ type: "checkpoint", seq });
+    expect(
+      worker.requests
+        .filter((r) => r.method === "PUT" && r.path.includes("/checkpoints/"))
+        .map((r) => `${r.path} ${r.status}`),
+    ).toEqual([`${routes.checkpoint(vault.vaultId, seq)} 201`]);
 
     // Prune every commit before the checkpoint, so only it can rebuild them.
     const gc = await worker.fetch(
@@ -416,6 +429,181 @@ describe("a fresh device", () => {
     expect(c.engine.record("renamed.md")?.syncedSha256).toBe(
       sha256Hex(enc("edited on c")),
     );
+  });
+});
+
+describe("retention and GC", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  afterEach(() => {
+    setSystemTime();
+  });
+
+  function gcOptions({ a, vault }: Setup): GcOptions {
+    return { api: a.api, keys: vault.keys, vaultId: vault.vaultId };
+  }
+
+  /** Chunk object keys in the bucket. */
+  function storedChunks(vaultId: string): Set<string> {
+    const prefix = chunksPrefix(vaultId);
+    return new Set(
+      [...worker.bucket.objects.keys()].filter((k) => k.startsWith(prefix)),
+    );
+  }
+
+  /** Every chunk key the stored commits and checkpoints reference. */
+  async function referencedChunks({ a, vault }: Setup): Promise<Set<string>> {
+    const { vaultId, keys } = vault;
+    const ids = new Set<string>();
+    const checkpoints = await a.api.listCheckpoints(vaultId);
+    for (const info of checkpoints) {
+      const cp = decodeCheckpoint(
+        keys,
+        vaultId,
+        info.seq,
+        await a.api.getCheckpoint(vaultId, info.seq),
+      );
+      for (const f of Object.values(cp.files))
+        f.chunks.forEach((id) => ids.add(id));
+    }
+    const after = checkpoints[0]?.seq ?? 0;
+    const { commits } = await a.api.listCommits(vaultId, after);
+    for (const stored of commits) {
+      for (const c of decodeCommit(keys, vaultId, stored).changes) {
+        if (c.op === "put") c.chunks.forEach((id) => ids.add(id));
+      }
+    }
+    return new Set([...ids].map((id) => chunkKey(vaultId, id)));
+  }
+
+  test("a lagging device gets 410 after GC and recovers from the engine's checkpoint", async () => {
+    const s = await twoDevices({ checkpointInterval: 3 });
+    const { a, b, vault } = s;
+    await a.write("doc.md", "v0");
+    await a.write("old.md", "old");
+    await a.sync();
+    await b.sync();
+    expect(b.engine.lastSeq).toBe(1);
+    for (let i = 1; i <= 4; i++) {
+      await a.write("doc.md", `v${i}`);
+      await a.sync();
+    }
+    await a.vault.delete("old.md");
+    await a.write("new.md", "new");
+    await a.sync();
+    // The engine wrote checkpoints at 3 and 6 on its own.
+    expect(
+      (await a.api.listCheckpoints(vault.vaultId)).map((c) => c.seq),
+    ).toEqual([3, 6]);
+
+    // b edits while it is behind.
+    await b.write("mine.md", "offline on b");
+    await b.settle();
+
+    // Keep nothing older than a day: prune up to the checkpoint at the head.
+    const plan = await planGc(
+      gcOptions(s),
+      { mode: "days", days: 1 },
+      Date.now() + 2 * DAY,
+    );
+    expect(plan.pruneBefore).toBe(6);
+    expect(plan.checkpoint).toBeNull(); // the engine's checkpoint is used
+    expect(await runGc(gcOptions(s), plan, ADMIN_SECRET)).toEqual({
+      deleted: plan.chunksToDelete.length,
+      prunedCommits: 5,
+      prunedCheckpoints: 1,
+    });
+
+    const before = worker.requests.length;
+    await b.sync();
+    const { vaultId } = vault;
+    expect(
+      worker.requests
+        .slice(before)
+        .filter((r) => r.token === b.account.deviceToken)
+        .map((r) => `${r.method} ${r.path} ${r.status}`)
+        .filter((r) => r.includes("/checkpoints") || r.includes("/commits")),
+    ).toEqual([
+      `GET ${routes.commits(vaultId)}?after=1 410`,
+      `GET ${routes.latestCheckpoint(vaultId)} 200`,
+      `GET ${routes.checkpoint(vaultId, 6)} 200`,
+      `GET ${routes.commits(vaultId)}?after=6 200`,
+      `POST ${routes.commits(vaultId)} 201`,
+      // b's checkpoint writer finds the one at 6 and writes nothing.
+      `GET ${routes.latestCheckpoint(vaultId)} 200`,
+    ]);
+    expect(b.events).toContainEqual({ type: "reloaded", seq: 6, fromSeq: 1 });
+    const expected = {
+      "doc.md": "v4",
+      "mine.md": "offline on b",
+      "new.md": "new",
+    };
+    expect(b.vault.snapshot()).toEqual(expected);
+    await a.sync();
+    expect(a.vault.snapshot()).toEqual(expected);
+  });
+
+  test("GC deletes only the chunks no retained version uses", async () => {
+    const t0 = Date.UTC(2026, 0, 5, 9);
+    setSystemTime(t0);
+    const s = await twoDevices({ checkpointInterval: 0 });
+    const { a, b, vault } = s;
+    const { vaultId } = vault;
+    await a.write("diary.md", "monday");
+    await a.write("template.md", "shared text");
+    await a.sync();
+    setSystemTime(t0 + DAY);
+    await a.write("diary.md", "tuesday");
+    await a.sync();
+    setSystemTime(t0 + 2 * DAY);
+    await b.sync();
+    // Same bytes as template.md: the push reuses the stored chunk.
+    await b.write("copy.md", "shared text");
+    await b.vault.rename("template.md", "archive/template.md");
+    await b.sync();
+    setSystemTime(t0 + 10 * DAY);
+    await a.sync();
+    await a.write("diary.md", "wednesday");
+    await a.sync();
+
+    // Keep five days: commit 4 and the vault as it was after commit 3.
+    const plan = await planGc(
+      gcOptions(s),
+      { mode: "days", days: 5 },
+      t0 + 12 * DAY,
+    );
+    expect(plan.pruneBefore).toBe(3);
+    const monday = chunkId(vault.keys.id, enc("monday"));
+    expect(plan.chunksToDelete).toEqual([monday]);
+
+    const before = storedChunks(vaultId);
+    expect(before.size).toBe(4);
+    await runGc(gcOptions(s), plan, ADMIN_SECRET);
+    const after = storedChunks(vaultId);
+    expect([...before].filter((k) => !after.has(k))).toEqual([
+      chunkKey(vaultId, monday),
+    ]);
+    for (const key of await referencedChunks(s)) {
+      expect(after.has(key)).toBe(true);
+    }
+
+    // A fresh device starts from the cutoff checkpoint and syncs; so do both
+    // devices that were there.
+    const c = await addDevice(a.account);
+    await c.sync({ scan: true });
+    const expected = {
+      "archive/template.md": "shared text",
+      "copy.md": "shared text",
+      "diary.md": "wednesday",
+    };
+    expect(c.vault.snapshot()).toEqual(expected);
+    await c.write("diary.md", "thursday");
+    await c.sync();
+    await a.sync();
+    await b.sync();
+    const final = { ...expected, "diary.md": "thursday" };
+    expect(a.vault.snapshot()).toEqual(final);
+    expect(b.vault.snapshot()).toEqual(final);
   });
 });
 

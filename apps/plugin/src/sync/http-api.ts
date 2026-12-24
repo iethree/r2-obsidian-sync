@@ -3,9 +3,13 @@
 // `fetchTransport` works anywhere `fetch` does.
 
 import {
+  ADMIN_SECRET_HEADER,
   CommitConflictResponse,
   ErrorResponse,
+  type GcRequest,
+  GcResponse,
   LatestCheckpointResponse,
+  ListCheckpointsResponse,
   ListCommitsResponse,
   MissingChunksResponse,
   OCTET_STREAM,
@@ -14,7 +18,7 @@ import {
   PutChunkResponse,
   routes,
 } from "@r2os/protocol";
-import { type ApiClient, ApiError, type PushCommitResult } from "./api.ts";
+import { ApiError, type GcApiClient, type PushCommitResult } from "./api.ts";
 
 export interface HttpRequest {
   method: "GET" | "POST" | "PUT";
@@ -63,7 +67,7 @@ interface Schema<T> {
   parse(value: unknown): T;
 }
 
-export class HttpApiClient implements ApiClient {
+export class HttpApiClient implements GcApiClient {
   private readonly baseUrl: string;
   private readonly transport: HttpTransport;
 
@@ -121,12 +125,26 @@ export class HttpApiClient implements ApiClient {
     this.ok(await this.send("PUT", routes.checkpoint(vaultId, seq), envelope));
   }
 
+  async listCheckpoints(vaultId: string) {
+    const res = await this.send("GET", routes.checkpoints(vaultId));
+    return this.json(res, ListCheckpointsResponse).checkpoints;
+  }
+
+  async gc(vaultId: string, request: GcRequest, adminSecret: string) {
+    const res = await this.send("POST", routes.gc(vaultId), request, {
+      [ADMIN_SECRET_HEADER]: adminSecret,
+    });
+    return this.json(res, GcResponse);
+  }
+
   private send(
     method: HttpRequest["method"],
     path: string,
     body?: unknown,
+    extraHeaders: Record<string, string> = {},
   ): Promise<HttpResponse> {
     const headers: Record<string, string> = {
+      ...extraHeaders,
       Authorization: `Bearer ${this.options.deviceToken}`,
     };
     let encoded: HttpRequest["body"];
