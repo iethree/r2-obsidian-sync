@@ -41,3 +41,16 @@ bun run typecheck   # type check every project
 bun run fmt         # format the code
 bun run check       # check formatting, then type check, then test
 ```
+
+### Worker
+
+`apps/worker/wrangler.jsonc` declares the R2 bucket `BUCKET`, the
+SQLite-backed Durable Objects `AccountDO` and `VaultDO`, and the secret
+`ADMIN_SECRET`. Wrangler is for local runs and deploys only; the tests use
+`bun test` with `bun:sqlite` in place of Durable Object storage.
+
+```bash
+cd apps/worker
+cp .dev.vars.example .dev.vars   # then set ADMIN_SECRET
+bun run dev                      # wrangler dev
+```

@@ -1,0 +1,27 @@
+// Wrangler is used for `wrangler dev` and `wrangler deploy` only; the tests
+// run under `bun test` (docs/technical-plan.md §5).
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "r2-obsidian-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+
+  // Encrypted chunks and checkpoints.
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "r2-obsidian-sync" }],
+
+  // AccountDO: one instance for the account. VaultDO: one instance per vault.
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "AccountDO" },
+      { "name": "VAULT", "class_name": "VaultDO" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AccountDO", "VaultDO"] },
+  ],
+
+  // Set with `wrangler secret put ADMIN_SECRET`; for `wrangler dev`, put it in
+  // `.dev.vars` (see `.dev.vars.example`).
+  "secrets": { "required": ["ADMIN_SECRET"] },
+}

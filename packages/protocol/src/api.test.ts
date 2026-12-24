@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CommitConflictResponse,
+  CreatePairingCodeResponse,
   CreateVaultRequest,
   EnrollRequest,
   EnrollResponse,
@@ -72,6 +73,15 @@ describe("enroll", () => {
     rejects(EnrollResponse, { deviceId, deviceToken: "" });
     rejects(EnrollResponse, { deviceToken: "tok" });
   });
+});
+
+test("CreatePairingCodeResponse", () => {
+  accepts(CreatePairingCodeResponse, {
+    pairingCode: "ABCDE-FGHJK",
+    expiresAt: 1,
+  });
+  rejects(CreatePairingCodeResponse, { pairingCode: "", expiresAt: 1 });
+  rejects(CreatePairingCodeResponse, { pairingCode: "ABCDE-FGHJK" });
 });
 
 describe("keyring", () => {

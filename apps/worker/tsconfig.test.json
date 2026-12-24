@@ -4,5 +4,5 @@
     "lib": ["ESNext"],
     "types": ["bun", "@cloudflare/workers-types"]
   },
-  "include": ["src/**/*.test.ts"]
+  "include": ["src/**/*.test.ts", "src/**/*.test-helpers.ts"]
 }

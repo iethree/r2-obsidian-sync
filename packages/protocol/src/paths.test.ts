@@ -14,6 +14,7 @@ describe("routes", () => {
   test("build v1 paths", () => {
     expect(API_PREFIX).toBe("/v1");
     expect(routes.enroll()).toBe("/v1/enroll");
+    expect(routes.pairingCodes()).toBe("/v1/pairing-codes");
     expect(routes.keyring()).toBe("/v1/keyring");
     expect(routes.device(deviceId)).toBe(`/v1/devices/${deviceId}`);
     expect(routes.vaults()).toBe("/v1/vaults");

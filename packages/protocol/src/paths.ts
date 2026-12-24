@@ -10,6 +10,7 @@ const vault = (vaultId: string) =>
 /** Paths of the v1 API routes (§5.1), including the {@link API_PREFIX}. */
 export const routes = {
   enroll: () => `${API_PREFIX}/enroll`,
+  pairingCodes: () => `${API_PREFIX}/pairing-codes`,
   keyring: () => `${API_PREFIX}/keyring`,
   device: (deviceId: string) =>
     `${API_PREFIX}/devices/${DeviceId.parse(deviceId)}`,

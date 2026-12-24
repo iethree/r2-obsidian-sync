@@ -1,6 +1,23 @@
-/** Placeholder Worker: every request gets 404 until the API is implemented. */
+// Worker entry point: wires the Workers bindings into `handleRequest`.
+
+import { ACCOUNT_OBJECT_NAME, AccountDO } from "./account-do.ts";
+import { handleRequest } from "./app.ts";
+import type { Env } from "./env.ts";
+import type { Services } from "./router.ts";
+
+export { AccountDO };
+export { VaultDO } from "./vault-do.ts";
+
+/** The real services behind the routes, from the Worker's bindings. */
+export function servicesFromEnv(env: Env): Services {
+  return {
+    account: env.ACCOUNT.getByName(ACCOUNT_OBJECT_NAME),
+    adminSecret: env.ADMIN_SECRET,
+  };
+}
+
 export default {
-  async fetch(_request: Request): Promise<Response> {
-    return new Response("Not found", { status: 404 });
+  fetch(request: Request, env: Env): Promise<Response> {
+    return handleRequest(request, servicesFromEnv(env));
   },
-} satisfies ExportedHandler;
+} satisfies ExportedHandler<Env>;

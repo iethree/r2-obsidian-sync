@@ -45,6 +45,21 @@ export const EnrollResponse = z.object({
 });
 export type EnrollResponse = z.infer<typeof EnrollResponse>;
 
+// --- POST /v1/pairing-codes ------------------------------------------------
+
+/**
+ * An enrolled device mints a one-time pairing code for a new device to pass as
+ * `pairingCode` to `POST /v1/enroll` before `expiresAt`. No request body; 201.
+ * The server stores only a hash of the code and deletes it once used.
+ */
+export const CreatePairingCodeResponse = z.object({
+  pairingCode: z.string().min(1),
+  expiresAt: Timestamp,
+});
+export type CreatePairingCodeResponse = z.infer<
+  typeof CreatePairingCodeResponse
+>;
+
 // --- GET/PUT /v1/keyring ----------------------------------------------------
 
 /**
