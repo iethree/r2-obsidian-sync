@@ -1,0 +1,89 @@
+import { expect, test } from "bun:test";
+import { ApiError } from "./api.ts";
+import {
+  HttpApiClient,
+  type HttpRequest,
+  type HttpResponse,
+} from "./http-api.ts";
+
+const vaultId = "vault_0123456789";
+const chunk = "a".repeat(52);
+const encode = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+
+function client(respond: (req: HttpRequest) => HttpResponse) {
+  const requests: HttpRequest[] = [];
+  const api = new HttpApiClient({
+    baseUrl: "https://sync.example/",
+    deviceToken: "tok",
+    transport: async (req) => {
+      requests.push(req);
+      return respond(req);
+    },
+  });
+  return { api, requests };
+}
+
+test("sends the bearer token and JSON bodies to the route paths", async () => {
+  const { api, requests } = client(() => ({
+    status: 200,
+    body: encode({ missing: [chunk] }),
+  }));
+  expect(await api.missingChunks(vaultId, [chunk])).toEqual([chunk]);
+  expect(requests[0]).toEqual({
+    method: "POST",
+    url: `https://sync.example/v1/vaults/${vaultId}/chunks/missing`,
+    headers: {
+      Authorization: "Bearer tok",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ ids: [chunk] }),
+  });
+});
+
+test("sends chunks as octet streams", async () => {
+  const { api, requests } = client(() => ({
+    status: 201,
+    body: encode({ created: true }),
+  }));
+  expect(await api.putChunk(vaultId, chunk, Uint8Array.of(1, 2))).toEqual({
+    created: true,
+  });
+  expect(requests[0]!.headers["Content-Type"]).toBe("application/octet-stream");
+  expect(requests[0]!.body).toEqual(Uint8Array.of(1, 2));
+});
+
+test("maps a commit 409 to the head", async () => {
+  const { api } = client(() => ({ status: 409, body: encode({ head: 7 }) }));
+  expect(await api.pushCommit(vaultId, { baseSeq: 3, payload: "AA" })).toEqual({
+    ok: false,
+    head: 7,
+  });
+});
+
+test("puts the commit query in the URL", async () => {
+  const { api, requests } = client(() => ({
+    status: 200,
+    body: encode({ commits: [], head: 0 }),
+  }));
+  await api.listCommits(vaultId, 12, 50);
+  expect(requests[0]!.url).toBe(
+    `https://sync.example/v1/vaults/${vaultId}/commits?after=12&limit=50`,
+  );
+});
+
+test("turns error responses into ApiError", async () => {
+  const { api } = client(() => ({
+    status: 404,
+    body: encode({ error: { code: "not_found", message: "no such chunk" } }),
+  }));
+  const err = await api.getChunk(vaultId, chunk).catch((e) => e);
+  expect(err).toBeInstanceOf(ApiError);
+  expect(err).toMatchObject({ status: 404, code: "not_found" });
+});
+
+test("rejects malformed responses", async () => {
+  const { api } = client(() => ({ status: 200, body: encode({ nope: 1 }) }));
+  await expect(api.latestCheckpoint(vaultId)).rejects.toMatchObject({
+    code: "bad_response",
+  });
+});

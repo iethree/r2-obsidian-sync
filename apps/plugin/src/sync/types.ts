@@ -1,0 +1,130 @@
+// Interfaces between the sync engine and the world around it: the vault, the
+// local index store and the clock. Nothing here depends on Obsidian, Node or
+// Bun, so tests can run the engine against in-memory versions.
+
+/** What the engine needs from `stat`. */
+export interface FileStat {
+  size: number;
+  /** Milliseconds since the Unix epoch. */
+  mtime: number;
+}
+
+/**
+ * The vault as the engine sees it. Paths are vault-relative with `/`
+ * separators, as Obsidian reports them. The Obsidian implementation maps these
+ * onto `vault.readBinary`, `vault.createBinary`/`modifyBinary`, `vault.trash`
+ * and `fileManager.renameFile` (plan §6.3).
+ */
+export interface VaultAdapter {
+  /** Every file in the vault. Folders are not listed. */
+  list(): Promise<string[]>;
+  /** `null` if there is no file at `path`. */
+  stat(path: string): Promise<FileStat | null>;
+  read(path: string): Promise<Uint8Array>;
+  /** Creates or overwrites the file, creating parent folders as needed. */
+  write(
+    path: string,
+    data: Uint8Array,
+    options?: { mtime?: number },
+  ): Promise<void>;
+  delete(path: string): Promise<void>;
+  /** Moves a file. `to` does not exist. Creates parent folders as needed. */
+  rename(from: string, to: string): Promise<void>;
+}
+
+/** A version of a file as the server knows it. */
+export interface SyncedVersion {
+  /** The seq of the commit (or checkpoint) that produced this version. */
+  seq: number;
+  sha256: string;
+  size: number;
+  chunks: string[];
+  mtime: number;
+}
+
+/**
+ * The index entry for one path (plan §4.2).
+ *
+ * `sha256`, `size` and `mtime` describe the local file the last time the
+ * engine hashed it. They are a cache: when `stat` still reports the same size
+ * and mtime, the engine trusts `sha256` instead of reading the file again.
+ *
+ * The `synced*` fields describe the version the server has for this path, as
+ * of the device's last pull or push. `syncedSha256` is `null` for a file the
+ * server does not have yet. The file has a local change exactly when its
+ * current hash differs from `syncedSha256` (an absent file counts as `null`).
+ */
+export interface FileRecord {
+  path: string;
+  sha256: string;
+  size: number;
+  mtime: number;
+  syncedSeq: number;
+  syncedSha256: string | null;
+  syncedSize: number;
+  syncedChunks: string[];
+  syncedMtime: number;
+}
+
+export interface SyncState {
+  /** The seq of the last commit applied locally. 0: none yet. */
+  lastSeq: number;
+  /** The highest head the server has reported. Used for rollback detection. */
+  highestSeq: number;
+}
+
+export interface Rename {
+  from: string;
+  to: string;
+}
+
+/** The change queue not yet pushed. Renames are hints for building commits. */
+export interface PendingChanges {
+  paths: string[];
+  renames: Rename[];
+}
+
+export interface StoredIndex {
+  state: SyncState;
+  files: FileRecord[];
+  pending: PendingChanges;
+}
+
+/** One atomic update of the index. */
+export interface IndexBatch {
+  putFiles?: FileRecord[];
+  deleteFiles?: string[];
+  state?: SyncState;
+  pending?: PendingChanges;
+}
+
+/**
+ * Persistent storage for one vault's local index (plan §4.2). The engine
+ * loads it once and then writes through it. Each `write` must be atomic.
+ */
+export interface IndexStore {
+  load(): Promise<StoredIndex>;
+  write(batch: IndexBatch): Promise<void>;
+}
+
+export function emptyIndex(): StoredIndex {
+  return {
+    state: { lastSeq: 0, highestSeq: 0 },
+    files: [],
+    pending: { paths: [], renames: [] },
+  };
+}
+
+/** Time and timers, injectable so tests can control them. */
+export interface Clock {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+export const systemClock: Clock = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) =>
+    globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+};

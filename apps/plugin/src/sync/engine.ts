@@ -1,0 +1,988 @@
+// The sync engine (plan §4.1, §4.2, §6.2, §6.3): watches for local changes
+// through `notifyChange`/`notifyRename`, pushes them in debounced batches as
+// encrypted commits, and pulls and applies other devices' commits.
+//
+// Every push and pull runs one at a time behind a mutex. The engine keeps the
+// whole index in memory and writes each change through to the IndexStore.
+
+import {
+  chunkId,
+  decryptChunk,
+  encryptChunk,
+  randomBytes,
+  splitIntoChunks,
+  type VaultSubkeys,
+} from "@r2os/crypto";
+import {
+  bytesToBase64Url,
+  type Change,
+  type Commit,
+  FORMAT_VERSION,
+  MAX_IDS_PER_REQUEST,
+} from "@r2os/protocol";
+import type { ApiClient } from "./api.ts";
+import {
+  decodeCheckpoint,
+  decodeCommit,
+  encodeCommit,
+  sha256Hex,
+} from "./codec.ts";
+import {
+  type ConflictResolver,
+  type ConflictVersion,
+  conflictCopyPath,
+  keepBothResolver,
+} from "./conflict.ts";
+import {
+  IntegrityError,
+  ProtocolError,
+  RollbackError,
+  SyncError,
+} from "./errors.ts";
+import {
+  type ChangeBatch,
+  ChangeQueue,
+  DEFAULT_DEBOUNCE,
+  type DebounceOptions,
+} from "./queue.ts";
+import {
+  type Clock,
+  type FileRecord,
+  type IndexStore,
+  type PendingChanges,
+  type Rename,
+  type SyncedVersion,
+  type SyncState,
+  systemClock,
+  type VaultAdapter,
+} from "./types.ts";
+import { chunked, concatBytes, mapLimit, Mutex } from "./util.ts";
+
+export interface SyncEngineOptions {
+  vaultId: string;
+  deviceId: string;
+  keys: VaultSubkeys;
+  vault: VaultAdapter;
+  api: ApiClient;
+  index: IndexStore;
+  debounce?: Partial<DebounceOptions>;
+  /** Chunk uploads and downloads in flight at once. Default 3. */
+  concurrency?: number;
+  /** Pad chunks to Padmé lengths (plan §3.5). Default off. */
+  padme?: boolean;
+  /** Paths the engine neither pushes nor applies (plan §6.4). */
+  isExcluded?: (path: string) => boolean;
+  /** How to settle a remote edit against a local one. Default: keep both. */
+  conflictResolver?: ConflictResolver;
+  clock?: Clock;
+  /** Push attempts (each after a 409 and a pull) before giving up. Default 5. */
+  maxPushAttempts?: number;
+  /** How long a failed automatic push waits before retrying. Default 30 s. */
+  retryDelayMs?: number;
+  /** A commit stops taking files once their content adds up to this. Default 32 MiB. */
+  maxBatchBytes?: number;
+  /** Most files in one commit. Default 500. */
+  maxChangesPerCommit?: number;
+}
+
+export type SyncEvent =
+  | { type: "pulled"; seq: number; commits: number }
+  | { type: "pushed"; seq: number; changes: number }
+  | {
+      type: "conflict";
+      kind: "both-modified";
+      path: string;
+      copyPath: string;
+      deviceId: string;
+    }
+  | { type: "conflict"; kind: "merged"; path: string; deviceId: string }
+  | {
+      type: "conflict";
+      kind: "delete-vs-modify";
+      path: string;
+      deviceId: string;
+      /** Which side survived: the modify always wins (plan §4.3). */
+      kept: "local" | "remote";
+    }
+  | { type: "rollback"; head: number; highestSeq: number }
+  | { type: "error"; error: unknown };
+
+/** The local file: its hash, and its bytes if the engine had to read them. */
+interface LocalFile {
+  sha256: string;
+  size: number;
+  mtime: number;
+  data?: Uint8Array;
+}
+
+/** Where a remote change came from. */
+interface Origin {
+  seq: number;
+  deviceId: string;
+  ts: number;
+}
+
+interface PlannedChange {
+  change: Change;
+  /** For a put: the file as read. For a rename: the file at `to`. */
+  local: LocalFile | null;
+  /** For a put: the plaintext of each chunk. */
+  pieces: Uint8Array[];
+}
+
+/** Device name used in conflict copies made from a checkpoint. */
+const CHECKPOINT_DEVICE = "remote";
+
+export class SyncEngine {
+  private readonly o: Required<
+    Omit<SyncEngineOptions, "debounce" | "conflictResolver">
+  > & { resolver: ConflictResolver };
+  private readonly files = new Map<string, FileRecord>();
+  private state: SyncState = { lastSeq: 0, highestSeq: 0 };
+  private readonly queue: ChangeQueue;
+  private readonly mutex = new Mutex();
+  private readonly listeners = new Set<(event: SyncEvent) => void>();
+  /** Paths the engine just wrote, with the hash it wrote (`null`: deleted). */
+  private readonly echoes = new Map<string, string | null>();
+  /** Renames the engine just made, as `from\0to`. */
+  private readonly renameEchoes = new Set<string>();
+  /** Index records changed since the last write to the store. */
+  private touched = new Map<string, FileRecord | null>();
+  /** The batch being pushed, still counted as pending until it lands. */
+  private inflight: ChangeBatch | null = null;
+  private halted: RollbackError | null = null;
+  private closed = false;
+
+  private constructor(options: SyncEngineOptions) {
+    this.o = {
+      vaultId: options.vaultId,
+      deviceId: options.deviceId,
+      keys: options.keys,
+      vault: options.vault,
+      api: options.api,
+      index: options.index,
+      concurrency: options.concurrency ?? 3,
+      padme: options.padme ?? false,
+      isExcluded: options.isExcluded ?? (() => false),
+      resolver: options.conflictResolver ?? keepBothResolver,
+      clock: options.clock ?? systemClock,
+      maxPushAttempts: options.maxPushAttempts ?? 5,
+      retryDelayMs: options.retryDelayMs ?? 30_000,
+      maxBatchBytes: options.maxBatchBytes ?? 32 * 1024 * 1024,
+      maxChangesPerCommit: options.maxChangesPerCommit ?? 500,
+    };
+    this.queue = new ChangeQueue(
+      { ...DEFAULT_DEBOUNCE, ...options.debounce },
+      this.o.clock,
+      () => this.onQueueDue(),
+    );
+  }
+
+  /** Loads the local index and returns a ready engine. */
+  static async open(options: SyncEngineOptions): Promise<SyncEngine> {
+    const engine = new SyncEngine(options);
+    const stored = await options.index.load();
+    engine.state = { ...stored.state };
+    for (const f of stored.files) engine.files.set(f.path, f);
+    engine.queue.load(stored.pending);
+    return engine;
+  }
+
+  /** The seq of the last commit applied on this device. */
+  get lastSeq(): number {
+    return this.state.lastSeq;
+  }
+
+  /** Paths with a change not yet pushed. */
+  get pendingPaths(): string[] {
+    return this.pending().paths;
+  }
+
+  /** The index record for `path`, if any. */
+  record(path: string): FileRecord | undefined {
+    const r = this.files.get(path);
+    return r && structuredClone(r);
+  }
+
+  on(listener: (event: SyncEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** Call on every vault create, modify and delete event. */
+  async notifyChange(path: string): Promise<void> {
+    if (this.closed || this.o.isExcluded(path)) return;
+    if (this.echoes.has(path)) {
+      const expected = this.echoes.get(path)!;
+      this.echoes.delete(path);
+      const local = await this.readLocal(path, false).catch(() => undefined);
+      if (local !== undefined && (local?.sha256 ?? null) === expected) return;
+    }
+    if (this.queue.add(path)) await this.persistPending();
+  }
+
+  /** Call on every vault rename event. */
+  async notifyRename(from: string, to: string): Promise<void> {
+    if (this.closed) return;
+    if (this.renameEchoes.delete(renameKey(from, to))) return;
+    const skipFrom = this.o.isExcluded(from);
+    const skipTo = this.o.isExcluded(to);
+    if (skipFrom && skipTo) return;
+    if (skipFrom) this.queue.add(to);
+    else if (skipTo) this.queue.add(from);
+    else this.queue.addRename(from, to);
+    await this.persistPending();
+  }
+
+  /** Fetches and applies new commits. */
+  pull(): Promise<void> {
+    return this.exclusive(() => this.pullLocked());
+  }
+
+  /** Pushes every pending change now, ready or not. */
+  flush(): Promise<void> {
+    return this.exclusive(() => this.pushQueued(this.queue.takeAll()));
+  }
+
+  /**
+   * Pulls, optionally scans the vault for changes made while the engine was
+   * not watching, then pushes everything pending. Run with `scan` on start.
+   */
+  sync(options: { scan?: boolean } = {}): Promise<void> {
+    return this.exclusive(async () => {
+      await this.pullLocked();
+      if (options.scan) await this.scanLocked();
+      await this.pushQueued(this.queue.takeAll());
+    });
+  }
+
+  /** Queues every file whose content differs from what was last synced. */
+  scan(): Promise<void> {
+    return this.exclusive(() => this.scanLocked());
+  }
+
+  /** Resolves once every queued push and pull has finished. */
+  idle(): Promise<void> {
+    return this.mutex.idle();
+  }
+
+  /** Stops the debounce timer. Pending changes stay in the index. */
+  close(): void {
+    this.closed = true;
+    this.queue.dispose();
+  }
+
+  // ------------------------------------------------------------- plumbing
+
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    return this.mutex.run(async () => {
+      if (this.halted) throw this.halted;
+      try {
+        return await task();
+      } catch (e) {
+        if (e instanceof RollbackError && !this.halted) {
+          this.halted = e;
+          this.emit({
+            type: "rollback",
+            head: e.head,
+            highestSeq: e.highestSeq,
+          });
+        }
+        throw e;
+      }
+    });
+  }
+
+  private onQueueDue(): void {
+    if (this.closed) return;
+    this.exclusive(() => this.pushQueued(this.queue.takeReady())).catch(
+      (error) => this.emit({ type: "error", error }),
+    );
+  }
+
+  private emit(event: SyncEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // A broken listener must not break syncing.
+      }
+    }
+  }
+
+  private pending(): PendingChanges {
+    const snap = this.queue.snapshot();
+    if (!this.inflight) return snap;
+    const paths = new Set([...this.inflight.paths, ...snap.paths]);
+    return {
+      paths: [...paths],
+      renames: [...this.inflight.renames, ...snap.renames],
+    };
+  }
+
+  private async persistPending(): Promise<void> {
+    await this.o.index.write({ pending: this.pending() });
+  }
+
+  /** Writes the touched records, the state and the queue in one batch. */
+  private async persist(): Promise<void> {
+    const touched = this.touched;
+    this.touched = new Map();
+    const putFiles: FileRecord[] = [];
+    const deleteFiles: string[] = [];
+    for (const [path, rec] of touched) {
+      if (rec) putFiles.push(rec);
+      else deleteFiles.push(path);
+    }
+    try {
+      await this.o.index.write({
+        putFiles,
+        deleteFiles,
+        state: { ...this.state },
+        pending: this.pending(),
+      });
+    } catch (e) {
+      for (const [path, rec] of touched) {
+        if (!this.touched.has(path)) this.touched.set(path, rec);
+      }
+      throw e;
+    }
+  }
+
+  private observeHead(head: number): void {
+    const highest = Math.max(this.state.highestSeq, this.state.lastSeq);
+    if (head < highest) throw new RollbackError(head, highest);
+    this.state.highestSeq = head;
+  }
+
+  // ------------------------------------------------------------ index state
+
+  private syncedOf(rec: FileRecord | undefined): SyncedVersion | null {
+    if (!rec || rec.syncedSha256 === null) return null;
+    return {
+      seq: rec.syncedSeq,
+      sha256: rec.syncedSha256,
+      size: rec.syncedSize,
+      chunks: rec.syncedChunks,
+      mtime: rec.syncedMtime,
+    };
+  }
+
+  private setRecord(
+    path: string,
+    local: LocalFile | null,
+    synced: SyncedVersion | null,
+  ): void {
+    if (!local && !synced) {
+      this.removeRecord(path);
+      return;
+    }
+    const rec: FileRecord = {
+      path,
+      // An absent file gets a size of -1, so the stat cache never matches it.
+      sha256: local?.sha256 ?? synced!.sha256,
+      size: local?.size ?? -1,
+      mtime: local?.mtime ?? -1,
+      syncedSeq: synced?.seq ?? 0,
+      syncedSha256: synced?.sha256 ?? null,
+      syncedSize: synced?.size ?? 0,
+      syncedChunks: synced ? [...synced.chunks] : [],
+      syncedMtime: synced?.mtime ?? 0,
+    };
+    this.files.set(path, rec);
+    this.touched.set(path, rec);
+  }
+
+  private removeRecord(path: string): void {
+    if (!this.files.has(path)) return;
+    this.files.delete(path);
+    this.touched.set(path, null);
+  }
+
+  // ---------------------------------------------------------------- vault io
+
+  /**
+   * The local file's hash, or `null` if it does not exist. With `useCache`,
+   * trusts the index's hash when size and mtime are unchanged.
+   */
+  private async readLocal(
+    path: string,
+    useCache: boolean,
+  ): Promise<LocalFile | null> {
+    const st = await this.o.vault.stat(path);
+    if (!st) return null;
+    const rec = this.files.get(path);
+    if (useCache && rec && rec.size === st.size && rec.mtime === st.mtime) {
+      return { sha256: rec.sha256, size: rec.size, mtime: rec.mtime };
+    }
+    let data: Uint8Array;
+    try {
+      data = await this.o.vault.read(path);
+    } catch (e) {
+      if (!(await this.o.vault.stat(path))) return null;
+      throw e;
+    }
+    return {
+      sha256: sha256Hex(data),
+      size: data.length,
+      mtime: st.mtime,
+      data,
+    };
+  }
+
+  private async localBytes(
+    path: string,
+    local: LocalFile,
+  ): Promise<Uint8Array> {
+    return local.data ?? (await this.o.vault.read(path));
+  }
+
+  private async writeFile(
+    path: string,
+    data: Uint8Array,
+    mtime?: number,
+  ): Promise<LocalFile> {
+    const sha256 = sha256Hex(data);
+    this.echoes.set(path, sha256);
+    await this.o.vault.write(path, data, mtime === undefined ? {} : { mtime });
+    const st = await this.o.vault.stat(path);
+    return { sha256, size: data.length, mtime: st?.mtime ?? 0 };
+  }
+
+  private async deleteFile(path: string): Promise<void> {
+    this.echoes.set(path, null);
+    await this.o.vault.delete(path);
+  }
+
+  private async renameFile(from: string, to: string): Promise<void> {
+    this.renameEchoes.add(renameKey(from, to));
+    await this.o.vault.rename(from, to);
+  }
+
+  /** Downloads, decrypts and reassembles a version, checking size and hash. */
+  private async download(v: {
+    sha256: string;
+    size: number;
+    chunks: string[];
+  }) {
+    const { api, keys, vaultId } = this.o;
+    const parts = await mapLimit(v.chunks, this.o.concurrency, async (id) =>
+      decryptChunk(keys, vaultId, id, await api.getChunk(vaultId, id)),
+    );
+    const data = parts.length === 1 ? parts[0]! : concatBytes(parts);
+    if (data.length !== v.size || sha256Hex(data) !== v.sha256) {
+      throw new IntegrityError(`downloaded file does not match ${v.sha256}`);
+    }
+    return data;
+  }
+
+  private version(v: SyncedVersion): ConflictVersion {
+    return {
+      sha256: v.sha256,
+      size: v.size,
+      chunks: [...v.chunks],
+      load: () => this.download(v),
+    };
+  }
+
+  // -------------------------------------------------------------------- pull
+
+  private async pullLocked(): Promise<void> {
+    if (this.state.lastSeq === 0) await this.loadCheckpoint();
+    let applied = 0;
+    for (;;) {
+      const page = await this.o.api.listCommits(
+        this.o.vaultId,
+        this.state.lastSeq,
+      );
+      this.observeHead(page.head);
+      for (const stored of page.commits) {
+        if (stored.seq !== this.state.lastSeq + 1) {
+          throw new ProtocolError(
+            `expected commit ${this.state.lastSeq + 1}, got ${stored.seq}`,
+          );
+        }
+        const commit = decodeCommit(this.o.keys, this.o.vaultId, stored);
+        await this.applyCommit(stored.seq, commit);
+        applied++;
+      }
+      if (page.commits.length === 0 || this.state.lastSeq >= page.head) break;
+    }
+    await this.persist();
+    if (applied > 0) {
+      this.emit({ type: "pulled", seq: this.state.lastSeq, commits: applied });
+    }
+  }
+
+  /** A fresh device starts from the latest checkpoint, if there is one. */
+  private async loadCheckpoint(): Promise<void> {
+    const { api, keys, vaultId } = this.o;
+    const info = await api.latestCheckpoint(vaultId);
+    if (!info || info.seq === 0) return;
+    const envelope = await api.getCheckpoint(vaultId, info.seq);
+    const checkpoint = decodeCheckpoint(keys, vaultId, info.seq, envelope);
+    const origin: Origin = {
+      seq: checkpoint.seq,
+      deviceId: CHECKPOINT_DEVICE,
+      ts: this.o.clock.now(),
+    };
+    for (const [path, f] of Object.entries(checkpoint.files)) {
+      await this.applyPut(path, { ...f, seq: checkpoint.seq }, origin);
+    }
+    this.state.lastSeq = checkpoint.seq;
+    this.state.highestSeq = Math.max(this.state.highestSeq, checkpoint.seq);
+    await this.persist();
+  }
+
+  private async applyCommit(seq: number, commit: Commit): Promise<void> {
+    const origin: Origin = { seq, deviceId: commit.deviceId, ts: commit.ts };
+    for (const change of commit.changes) {
+      switch (change.op) {
+        case "put":
+          await this.applyPut(
+            change.path,
+            {
+              seq,
+              sha256: change.sha256,
+              size: change.size,
+              chunks: change.chunks,
+              mtime: change.mtime,
+            },
+            origin,
+          );
+          break;
+        case "delete":
+          await this.applyDelete(change.path, origin);
+          break;
+        case "rename":
+          await this.applyRename(change.from, change.to, origin);
+          break;
+      }
+    }
+    this.state.lastSeq = seq;
+    this.state.highestSeq = Math.max(this.state.highestSeq, seq);
+    await this.persist();
+  }
+
+  /**
+   * A remote put. The file has a local change when its hash differs from the
+   * synced one. Without one, the remote version simply replaces it. With
+   * one, a local delete loses to the remote modify, and a local edit goes to
+   * the conflict resolver.
+   */
+  private async applyPut(
+    path: string,
+    v: SyncedVersion,
+    origin: Origin,
+  ): Promise<void> {
+    if (this.o.isExcluded(path)) return;
+    const local = await this.readLocal(path, true);
+    const base = this.syncedOf(this.files.get(path));
+    if (local && local.sha256 === v.sha256) {
+      this.setRecord(path, local, v);
+      return;
+    }
+    const changed = (local?.sha256 ?? null) !== (base?.sha256 ?? null);
+    if (!changed || !local) {
+      if (changed) {
+        this.emit({
+          type: "conflict",
+          kind: "delete-vs-modify",
+          path,
+          deviceId: origin.deviceId,
+          kept: "remote",
+        });
+      }
+      const written = await this.writeFile(
+        path,
+        await this.download(v),
+        v.mtime,
+      );
+      this.setRecord(path, written, v);
+      return;
+    }
+
+    const resolution = await this.o.resolver.resolve({
+      path,
+      local: await this.localBytes(path, local),
+      remote: { ...this.version(v), deviceId: origin.deviceId, ts: origin.ts },
+      base: base && this.version(base),
+    });
+    if (resolution.kind === "merged") {
+      const written = await this.writeFile(path, resolution.data);
+      this.setRecord(path, written, v);
+      if (written.sha256 !== v.sha256) this.queue.add(path);
+      this.emit({
+        type: "conflict",
+        kind: "merged",
+        path,
+        deviceId: origin.deviceId,
+      });
+      return;
+    }
+    const copyPath = await this.freeConflictPath(path, origin);
+    const copy = await this.writeFile(
+      copyPath,
+      await this.download(v),
+      v.mtime,
+    );
+    this.setRecord(copyPath, copy, null);
+    // Keep the local file, now as an edit on top of the remote version.
+    this.setRecord(path, local, v);
+    this.queue.add(path);
+    this.queue.add(copyPath);
+    this.emit({
+      type: "conflict",
+      kind: "both-modified",
+      path,
+      copyPath,
+      deviceId: origin.deviceId,
+    });
+  }
+
+  /** A remote delete. A local edit wins and is uploaded again as a new file. */
+  private async applyDelete(path: string, origin: Origin): Promise<void> {
+    if (this.o.isExcluded(path)) return;
+    const local = await this.readLocal(path, true);
+    const base = this.syncedOf(this.files.get(path));
+    if (!local) {
+      this.removeRecord(path);
+      return;
+    }
+    if (local.sha256 === base?.sha256) {
+      await this.deleteFile(path);
+      this.removeRecord(path);
+      return;
+    }
+    this.setRecord(path, local, null);
+    this.queue.add(path);
+    if (base) {
+      this.emit({
+        type: "conflict",
+        kind: "delete-vs-modify",
+        path,
+        deviceId: origin.deviceId,
+        kept: "local",
+      });
+    }
+  }
+
+  /**
+   * A remote rename. If `from` is unchanged locally and `to` is free, it is a
+   * local rename. Otherwise it becomes a delete of `from` and a put of its
+   * synced version at `to`, each with the usual conflict rules.
+   */
+  private async applyRename(
+    from: string,
+    to: string,
+    origin: Origin,
+  ): Promise<void> {
+    const synced = this.syncedOf(this.files.get(from));
+    // Without a synced version of `from` (an excluded path, say) the content
+    // for `to` is unknown here. It arrives with the file's next put.
+    if (!synced) return;
+    const moved = { ...synced, seq: origin.seq };
+    if (!this.o.isExcluded(from) && !this.o.isExcluded(to)) {
+      const local = await this.readLocal(from, true);
+      const target = await this.o.vault.stat(to);
+      if (
+        local &&
+        local.sha256 === synced.sha256 &&
+        !target &&
+        !this.syncedOf(this.files.get(to))
+      ) {
+        await this.renameFile(from, to);
+        const st = await this.o.vault.stat(to);
+        this.removeRecord(from);
+        this.setRecord(
+          to,
+          { ...local, mtime: st?.mtime ?? local.mtime },
+          moved,
+        );
+        return;
+      }
+    }
+    await this.applyDelete(from, origin);
+    await this.applyPut(to, moved, origin);
+  }
+
+  private async freeConflictPath(
+    path: string,
+    origin: Origin,
+  ): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      const candidate = conflictCopyPath(
+        path,
+        origin.deviceId,
+        origin.ts,
+        attempt,
+      );
+      if (
+        !this.files.has(candidate) &&
+        !this.queue.has(candidate) &&
+        !(await this.o.vault.stat(candidate))
+      ) {
+        return candidate;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------- push
+
+  private async pushQueued(batch: ChangeBatch): Promise<void> {
+    if (batch.paths.length === 0) return;
+    this.inflight = batch;
+    try {
+      await this.pushLocked(batch);
+    } catch (e) {
+      this.inflight = null;
+      this.queue.restore(batch, this.o.retryDelayMs);
+      await this.persistPending().catch(() => {});
+      throw e;
+    }
+    this.inflight = null;
+    await this.persistPending();
+  }
+
+  private async pushLocked(batch: ChangeBatch): Promise<void> {
+    const { isExcluded } = this.o;
+    const renames = composeRenames(batch.renames).filter(
+      (r) => !isExcluded(r.from) && !isExcluded(r.to),
+    );
+    const paths = batch.paths.filter((p) => !isExcluded(p));
+    for (const group of await this.splitBatch(paths, renames)) {
+      await this.pushGroup(group);
+    }
+  }
+
+  /** Splits a batch into commits of bounded size. Renames go in the first. */
+  private async splitBatch(
+    paths: string[],
+    renames: Rename[],
+  ): Promise<ChangeBatch[]> {
+    const linked = new Set(renames.flatMap((r) => [r.from, r.to]));
+    const groups: ChangeBatch[] = [];
+    let current: ChangeBatch = { paths: [...linked], renames };
+    let bytes = 0;
+    for (const p of paths) {
+      if (linked.has(p)) continue;
+      const size = (await this.o.vault.stat(p))?.size ?? 0;
+      if (
+        current.paths.length > 0 &&
+        (bytes + size > this.o.maxBatchBytes ||
+          current.paths.length >= this.o.maxChangesPerCommit)
+      ) {
+        groups.push(current);
+        current = { paths: [], renames: [] };
+        bytes = 0;
+      }
+      current.paths.push(p);
+      bytes += size;
+    }
+    if (current.paths.length > 0) groups.push(current);
+    return groups;
+  }
+
+  /** Pushes one commit. On a 409: pull, plan the changes again, retry. */
+  private async pushGroup(group: ChangeBatch): Promise<void> {
+    const { api, keys, vaultId, deviceId } = this.o;
+    for (let attempt = 1; ; attempt++) {
+      const plan = await this.planChanges(group);
+      if (plan.length === 0) {
+        await this.persist();
+        return;
+      }
+      await this.uploadChunks(plan);
+      const baseSeq = this.state.lastSeq;
+      const commit: Commit = {
+        v: FORMAT_VERSION,
+        id: bytesToBase64Url(randomBytes(16)),
+        deviceId,
+        baseSeq,
+        ts: this.o.clock.now(),
+        changes: plan.map((p) => p.change),
+      };
+      const payload = encodeCommit(keys, vaultId, commit);
+      const result = await api.pushCommit(vaultId, { baseSeq, payload });
+      if (result.ok) {
+        if (result.seq !== baseSeq + 1) {
+          throw new ProtocolError(
+            `commit on ${baseSeq} was given seq ${result.seq}`,
+          );
+        }
+        this.observeHead(result.seq);
+        this.recordPushed(result.seq, plan);
+        this.state.lastSeq = result.seq;
+        await this.persist();
+        this.emit({ type: "pushed", seq: result.seq, changes: plan.length });
+        return;
+      }
+      this.observeHead(result.head);
+      if (attempt >= this.o.maxPushAttempts) {
+        throw new SyncError(`push still conflicting after ${attempt} attempts`);
+      }
+      // Rebase: apply what landed first, then plan the changes again.
+      await this.pullLocked();
+    }
+  }
+
+  /**
+   * Turns queued paths into commit changes by comparing each file with its
+   * synced version. A rename is used when the old path is gone, the new one
+   * holds a file the server does not have yet, and `to` is otherwise free;
+   * a put follows if the content changed too.
+   */
+  private async planChanges(group: ChangeBatch): Promise<PlannedChange[]> {
+    const overlay = new Map<string, SyncedVersion | null>();
+    const synced = (p: string) =>
+      overlay.has(p) ? overlay.get(p)! : this.syncedOf(this.files.get(p));
+    const locals = new Map<string, LocalFile | null>();
+    const local = async (p: string) => {
+      if (!locals.has(p)) locals.set(p, await this.readLocal(p, false));
+      return locals.get(p)!;
+    };
+
+    const plan: PlannedChange[] = [];
+    for (const { from, to } of group.renames) {
+      const s = synced(from);
+      if (!s || synced(to) || (await local(from))) continue;
+      const target = await local(to);
+      if (!target) continue;
+      plan.push({
+        change: { op: "rename", from, to, prevSha256: s.sha256 },
+        local: target,
+        pieces: [],
+      });
+      overlay.set(to, s);
+      overlay.set(from, null);
+    }
+
+    for (const path of new Set(group.paths)) {
+      const l = await local(path);
+      const s = synced(path);
+      if (!l) {
+        if (s) {
+          plan.push({
+            change: { op: "delete", path, prevSha256: s.sha256 },
+            local: null,
+            pieces: [],
+          });
+        }
+        continue;
+      }
+      if (s && l.sha256 === s.sha256) {
+        // Unchanged. Refresh the hash cache, unless a rename records it.
+        if (!overlay.has(path)) this.setRecord(path, l, s);
+        continue;
+      }
+      const pieces = splitIntoChunks(l.data!);
+      plan.push({
+        change: {
+          op: "put",
+          path,
+          chunks: pieces.map((c) => chunkId(this.o.keys.id, c)),
+          size: l.size,
+          sha256: l.sha256,
+          mtime: Math.max(0, Math.floor(l.mtime)),
+          prevSha256: s?.sha256 ?? null,
+        },
+        local: l,
+        pieces,
+      });
+    }
+    return plan;
+  }
+
+  /** Asks which chunks the server lacks, then encrypts and uploads those. */
+  private async uploadChunks(plan: PlannedChange[]): Promise<void> {
+    const { api, keys, vaultId } = this.o;
+    const pieces = new Map<string, Uint8Array>();
+    for (const p of plan) {
+      if (p.change.op !== "put") continue;
+      p.change.chunks.forEach((id, i) => pieces.set(id, p.pieces[i]!));
+    }
+    const missing: string[] = [];
+    for (const ids of chunked([...pieces.keys()], MAX_IDS_PER_REQUEST)) {
+      missing.push(...(await api.missingChunks(vaultId, ids)));
+    }
+    await mapLimit(missing, this.o.concurrency, async (id) => {
+      const plaintext = pieces.get(id);
+      if (!plaintext) {
+        throw new ProtocolError(
+          `server asked for chunk ${id}, which was not offered`,
+        );
+      }
+      const { envelope } = encryptChunk(keys, vaultId, plaintext, {
+        padme: this.o.padme,
+      });
+      await api.putChunk(vaultId, id, envelope);
+    });
+  }
+
+  /** Updates the index after commit `seq` landed. */
+  private recordPushed(seq: number, plan: PlannedChange[]): void {
+    for (const { change, local } of plan) {
+      switch (change.op) {
+        case "put":
+          this.setRecord(change.path, local, {
+            seq,
+            sha256: change.sha256,
+            size: change.size,
+            chunks: change.chunks,
+            mtime: change.mtime,
+          });
+          break;
+        case "delete":
+          this.removeRecord(change.path);
+          break;
+        case "rename": {
+          const moved = this.syncedOf(this.files.get(change.from))!;
+          this.removeRecord(change.from);
+          this.setRecord(change.to, local, { ...moved, seq });
+          break;
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------- scan
+
+  private async scanLocked(): Promise<void> {
+    const { isExcluded } = this.o;
+    const paths = new Set(
+      (await this.o.vault.list()).filter((p) => !isExcluded(p)),
+    );
+    for (const p of this.files.keys()) if (!isExcluded(p)) paths.add(p);
+    for (const path of paths) {
+      const local = await this.readLocal(path, true);
+      const rec = this.files.get(path);
+      const synced = this.syncedOf(rec);
+      if ((local?.sha256 ?? null) !== (synced?.sha256 ?? null)) {
+        this.queue.add(path);
+      } else if (!local) {
+        this.removeRecord(path);
+      } else if (
+        rec &&
+        (rec.mtime !== local.mtime || rec.size !== local.size)
+      ) {
+        this.setRecord(path, local, synced);
+      }
+    }
+    await this.persist();
+  }
+}
+
+function renameKey(from: string, to: string): string {
+  return `${from}\0${to}`;
+}
+
+/** Joins rename chains (a→b, b→c becomes a→c) and drops renames back. */
+export function composeRenames(renames: readonly Rename[]): Rename[] {
+  const chains: Rename[] = [];
+  for (const r of renames) {
+    const chain = chains.find((c) => c.to === r.from);
+    if (chain) chain.to = r.to;
+    else chains.push({ from: r.from, to: r.to });
+  }
+  return chains.filter((c) => c.from !== c.to);
+}
