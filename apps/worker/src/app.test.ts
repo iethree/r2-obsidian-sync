@@ -11,24 +11,21 @@ import {
   PutKeyringResponse,
   routes,
 } from "@r2os/protocol";
-import { AccountService, PAIRING_CODE_TTL_MS } from "./account.ts";
+import { PAIRING_CODE_TTL_MS } from "./account.ts";
 import { handleRequest } from "./app.ts";
 import { deviceWrap, keyring, vaultRecord } from "./fixtures.test-helpers.ts";
 import { MAX_JSON_BODY_BYTES } from "./http.ts";
-import type { Services } from "./router.ts";
-import { FakeClock, sqliteExecutor } from "./sqlite.test-helpers.ts";
+import { testServices, type TestServices } from "./services.test-helpers.ts";
+import { FakeClock } from "./sqlite.test-helpers.ts";
 
 const ADMIN_SECRET = "correct horse battery staple";
 
 let clock: FakeClock;
-let services: Services;
+let services: TestServices;
 
 beforeEach(() => {
   clock = new FakeClock();
-  services = {
-    account: new AccountService(sqliteExecutor(), clock),
-    adminSecret: ADMIN_SECRET,
-  };
+  services = testServices(clock, ADMIN_SECRET);
 });
 
 interface CallOptions {

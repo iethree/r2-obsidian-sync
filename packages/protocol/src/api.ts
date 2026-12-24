@@ -4,7 +4,12 @@
 // so they have no schema here; everything else is JSON.
 
 import { z } from "zod";
-import { MAX_COMMITS_PER_PAGE, MAX_IDS_PER_REQUEST } from "./constants.ts";
+import {
+  MAX_COMMITS_PER_PAGE,
+  MAX_IDS_PER_REQUEST,
+  WS_PROTOCOL,
+  WS_TOKEN_PROTOCOL_PREFIX,
+} from "./constants.ts";
 import { DeviceWrap, Keyring, VaultRecord } from "./objects.ts";
 import {
   ByteSize,
@@ -181,7 +186,11 @@ export type StoredCommit = z.infer<typeof StoredCommit>;
 
 /**
  * Commits with seq greater than `after`, in order. If the last one is below
- * `head`, there are more: ask again after it.
+ * `head`, there are more: ask again after it. A page can hold fewer than
+ * `limit` commits even when there are more, to bound its size.
+ *
+ * If GC has pruned commits after `after`, the response is 410 with error code
+ * `commits_pruned`: start from the latest checkpoint instead.
  */
 export const ListCommitsResponse = z.object({
   commits: z.array(StoredCommit).max(MAX_COMMITS_PER_PAGE),
@@ -225,15 +234,42 @@ export type LatestCheckpointResponse = z.infer<typeof LatestCheckpointResponse>;
 export const HeadMessage = z.object({ head: Seq });
 export type HeadMessage = z.infer<typeof HeadMessage>;
 
+/**
+ * The subprotocols for `new WebSocket(url, wsProtocols(deviceToken))`. The
+ * second one carries the device token, since browsers cannot set
+ * `Authorization` on a WebSocket.
+ */
+export function wsProtocols(deviceToken: string): string[] {
+  return [WS_PROTOCOL, `${WS_TOKEN_PROTOCOL_PREFIX}${deviceToken}`];
+}
+
 // --- POST /v1/vaults/:v/gc --------------------------------------------------
 
 /**
- * Deletes the listed chunks. Needs the `X-R2OS-Admin-Secret` header as well as
- * the device token.
+ * Deletes the listed chunks and, if `pruneBefore` is set, the commits and
+ * checkpoints with a seq below it. `pruneBefore` must be the seq of a stored
+ * checkpoint, so the log can still be replayed from it; otherwise the
+ * response is 409 with error code `no_checkpoint`. Needs the
+ * `X-R2OS-Admin-Secret` header as well as the device token. This is the only
+ * route that deletes anything.
  */
-export const GcRequest = z.object({ chunks: ChunkIdList.min(1) });
+export const GcRequest = z
+  .object({
+    chunks: ChunkIdList.default([]),
+    pruneBefore: Seq.optional(),
+  })
+  .refine((r) => r.chunks.length > 0 || r.pruneBefore !== undefined, {
+    message: "give chunks to delete, pruneBefore, or both",
+  });
 export type GcRequest = z.infer<typeof GcRequest>;
 
-/** How many of the listed chunks existed and were deleted. */
-export const GcResponse = z.object({ deleted: z.int().nonnegative() });
+/**
+ * `deleted`: how many of the listed chunks existed and were deleted.
+ * `prunedCommits` and `prunedCheckpoints`: how many were pruned.
+ */
+export const GcResponse = z.object({
+  deleted: z.int().nonnegative(),
+  prunedCommits: z.int().nonnegative(),
+  prunedCheckpoints: z.int().nonnegative(),
+});
 export type GcResponse = z.infer<typeof GcResponse>;

@@ -47,18 +47,19 @@ export class HttpError extends Error {
 
 /**
  * Reads the request body as JSON and validates it against `schema`. Throws an
- * {@link HttpError}: 413 if the body is too large, 400 if it is not JSON or
- * does not match.
+ * {@link HttpError}: 413 if the body is over `maxBytes`, 400 if it is not JSON
+ * or does not match.
  */
 export async function readJson<S extends z.ZodType>(
   request: Request,
   schema: S,
+  maxBytes = MAX_JSON_BODY_BYTES,
 ): Promise<z.output<S>> {
   const declared = Number(request.headers.get("Content-Length") ?? 0);
-  if (declared > MAX_JSON_BODY_BYTES) throw tooLarge();
+  if (declared > maxBytes) throw tooLarge(maxBytes);
   const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_JSON_BODY_BYTES) {
-    throw tooLarge();
+  if (new TextEncoder().encode(text).length > maxBytes) {
+    throw tooLarge(maxBytes);
   }
   let value: unknown;
   try {
@@ -76,10 +77,28 @@ export async function readJson<S extends z.ZodType>(
   return result.data;
 }
 
-function tooLarge() {
+/**
+ * Reads a raw (`application/octet-stream`) request body. Throws an
+ * {@link HttpError}: 413 if it is over `maxBytes`, 400 if it is empty.
+ */
+export async function readBytes(
+  request: Request,
+  maxBytes: number,
+): Promise<ArrayBuffer> {
+  const declared = Number(request.headers.get("Content-Length") ?? 0);
+  if (declared > maxBytes) throw tooLarge(maxBytes);
+  const body = await request.arrayBuffer();
+  if (body.byteLength > maxBytes) throw tooLarge(maxBytes);
+  if (body.byteLength === 0) {
+    throw new HttpError(400, "empty_body", "request body is empty");
+  }
+  return body;
+}
+
+function tooLarge(maxBytes: number) {
   return new HttpError(
     413,
     "body_too_large",
-    `request body is over ${MAX_JSON_BODY_BYTES} bytes`,
+    `request body is over ${maxBytes} bytes`,
   );
 }

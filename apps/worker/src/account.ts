@@ -60,6 +60,8 @@ export interface AccountApi {
   listVaults(): Promise<VaultRecord[]>;
   /** Adds a vault; `false` if its ID is taken. */
   createVault(record: VaultRecord, createdBy: string): Promise<boolean>;
+  /** True if the vault is in the registry. Only those vaults can be used. */
+  hasVault(vaultId: string): Promise<boolean>;
 }
 
 const MIGRATIONS = [
@@ -228,6 +230,14 @@ export class AccountService implements AccountApi {
       this.clock.now(),
     );
     return inserted.length > 0;
+  }
+
+  async hasVault(vaultId: string): Promise<boolean> {
+    const rows = this.sql.exec(
+      "SELECT 1 AS found FROM vaults WHERE vault_id = ?",
+      vaultId,
+    );
+    return rows.length > 0;
   }
 
   private insertDevice(enrolment: Enrolment, via: "admin" | "pairing") {

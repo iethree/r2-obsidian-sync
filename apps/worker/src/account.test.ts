@@ -194,6 +194,13 @@ describe("vaults", () => {
     ]);
   });
 
+  test("hasVault reports registry membership", async () => {
+    expect(await account.hasVault("vault-aaaaaaaa")).toBe(false);
+    await account.createVault(vaultRecord("vault-aaaaaaaa"), "d");
+    expect(await account.hasVault("vault-aaaaaaaa")).toBe(true);
+    expect(await account.hasVault("vault-bbbbbbbb")).toBe(false);
+  });
+
   test("IDs are unique and an existing record is kept", async () => {
     await account.createVault(vaultRecord("vault-aaaaaaaa"), "d");
     const other = { ...vaultRecord("vault-aaaaaaaa"), encName: "AA" };

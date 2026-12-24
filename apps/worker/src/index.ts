@@ -13,6 +13,8 @@ export function servicesFromEnv(env: Env): Services {
   return {
     account: env.ACCOUNT.getByName(ACCOUNT_OBJECT_NAME),
     adminSecret: env.ADMIN_SECRET,
+    vault: (vaultId) => env.VAULT.getByName(vaultId),
+    bucket: env.BUCKET,
   };
 }
 

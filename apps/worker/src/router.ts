@@ -3,14 +3,29 @@
 // the request, runs the bearer-token check for device routes and turns thrown
 // `HttpError`s into error responses.
 
+import { WS_TOKEN_PROTOCOL_PREFIX } from "@r2os/protocol";
 import type { AccountApi } from "./account.ts";
+import type { BlobStore } from "./blobs.ts";
 import { errorResponse, HttpError } from "./http.ts";
+import type { VaultApi } from "./vault.ts";
+
+/**
+ * A vault's Durable Object as the routes see it: {@link VaultApi} over RPC,
+ * plus `fetch`, which takes WebSocket upgrades.
+ */
+export interface VaultStub extends VaultApi {
+  fetch(request: Request): Promise<Response>;
+}
 
 /** What route handlers can reach. Tests pass fakes. */
 export interface Services {
   account: AccountApi;
   /** `ADMIN_SECRET`; `undefined` if the secret is not set. */
   adminSecret: string | undefined;
+  /** The vault's Durable Object. The ID is valid and in the registry. */
+  vault(vaultId: string): VaultStub;
+  /** The R2 bucket of chunks and checkpoints. */
+  bucket: BlobStore;
 }
 
 export interface RouteContext {
@@ -94,6 +109,34 @@ export function bearerToken(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
+/** True if `request` asks for a WebSocket upgrade. */
+export function isWebSocketUpgrade(request: Request): boolean {
+  return request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+}
+
+/** The subprotocols a WebSocket upgrade offers, in order. */
+export function webSocketProtocols(request: Request): string[] {
+  const header = request.headers.get("Sec-WebSocket-Protocol") ?? "";
+  return header
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p !== "");
+}
+
+/**
+ * The request's device token: the bearer token, or, on a WebSocket upgrade,
+ * the token in an `r2os.token.<token>` subprotocol, since browsers cannot set
+ * `Authorization` on a WebSocket.
+ */
+export function deviceToken(request: Request): string | null {
+  const bearer = bearerToken(request);
+  if (bearer || !isWebSocketUpgrade(request)) return bearer;
+  const offered = webSocketProtocols(request).find((p) =>
+    p.startsWith(WS_TOKEN_PROTOCOL_PREFIX),
+  );
+  return offered?.slice(WS_TOKEN_PROTOCOL_PREFIX.length) || null;
+}
+
 function unauthorized(code: string, message: string) {
   return new HttpError(401, code, message, { "WWW-Authenticate": "Bearer" });
 }
@@ -116,7 +159,7 @@ export function createRouter(routes: readonly Route[]) {
         }
         const ctx: RouteContext = { request, url, params, services };
         if (r.auth === "none") return await r.handler(ctx);
-        const token = bearerToken(request);
+        const token = deviceToken(request);
         if (!token) {
           throw unauthorized("unauthorized", "missing bearer device token");
         }

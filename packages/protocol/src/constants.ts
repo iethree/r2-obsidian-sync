@@ -15,6 +15,18 @@ export const CHUNK_SIZE = 4 * 1024 * 1024;
  */
 export const MAX_CHUNK_OBJECT_BYTES = CHUNK_SIZE + 1024;
 
+/**
+ * Largest checkpoint object the Worker accepts (32 MiB). The Worker holds the
+ * body in memory while it stores it.
+ */
+export const MAX_CHECKPOINT_OBJECT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Largest `POST commits` request body the Worker accepts (1 MiB of JSON).
+ * Clients split bigger changes across several commits.
+ */
+export const MAX_COMMIT_REQUEST_BYTES = 1024 * 1024;
+
 /** Most chunk IDs in one `chunks/missing` request or one `gc` request. */
 export const MAX_IDS_PER_REQUEST = 1000;
 
@@ -26,6 +38,26 @@ export const CHECKPOINT_INTERVAL = 500;
 
 /** Header for `ADMIN_SECRET` on `POST /v1/vaults/:v/gc`. */
 export const ADMIN_SECRET_HEADER = "X-R2OS-Admin-Secret";
+
+/**
+ * WebSocket subprotocol of `GET /v1/vaults/:v/ws`. The server echoes it in
+ * `Sec-WebSocket-Protocol`.
+ */
+export const WS_PROTOCOL = "r2os.v1";
+
+/**
+ * Browsers cannot set `Authorization` on a WebSocket, so a client may offer
+ * the device token as a second subprotocol, `r2os.token.<deviceToken>`,
+ * instead. See `wsProtocols`.
+ */
+export const WS_TOKEN_PROTOCOL_PREFIX = "r2os.token.";
+
+/**
+ * A client may send {@link WS_PING} on the WebSocket to keep it open; the
+ * server answers {@link WS_PONG} without waking the Durable Object.
+ */
+export const WS_PING = "ping";
+export const WS_PONG = "pong";
 
 /** Content type of chunk and checkpoint bodies (encrypted envelopes). */
 export const OCTET_STREAM = "application/octet-stream";

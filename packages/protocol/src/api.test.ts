@@ -26,8 +26,14 @@ import {
   PutDeviceRequest,
   PutKeyringRequest,
   PutKeyringResponse,
+  wsProtocols,
 } from "./api.ts";
-import { MAX_COMMITS_PER_PAGE, MAX_IDS_PER_REQUEST } from "./constants.ts";
+import {
+  MAX_COMMITS_PER_PAGE,
+  MAX_IDS_PER_REQUEST,
+  WS_PROTOCOL,
+  WS_TOKEN_PROTOCOL_PREFIX,
+} from "./constants.ts";
 import {
   accepts,
   bytes,
@@ -200,8 +206,24 @@ test("WebSocket {head} message", () => {
 
 test("gc", () => {
   accepts(GcRequest, { chunks: [chunkA] });
+  accepts(GcRequest, { chunks: [chunkA], pruneBefore: 500 });
+  accepts(GcRequest, { pruneBefore: 0 });
+  expect(GcRequest.parse({ pruneBefore: 3 })).toEqual({
+    chunks: [],
+    pruneBefore: 3,
+  });
   rejects(GcRequest, { chunks: [] });
+  rejects(GcRequest, {});
+  rejects(GcRequest, { pruneBefore: -1 });
   rejects(GcRequest, { chunks: [chunkA.toUpperCase()] });
-  accepts(GcResponse, { deleted: 0 });
-  rejects(GcResponse, { deleted: -1 });
+  accepts(GcResponse, { deleted: 0, prunedCommits: 0, prunedCheckpoints: 0 });
+  rejects(GcResponse, { deleted: -1, prunedCommits: 0, prunedCheckpoints: 0 });
+  rejects(GcResponse, { deleted: 0 });
+});
+
+test("wsProtocols", () => {
+  expect(wsProtocols("tok_en-123")).toEqual([
+    WS_PROTOCOL,
+    `${WS_TOKEN_PROTOCOL_PREFIX}tok_en-123`,
+  ]);
 });

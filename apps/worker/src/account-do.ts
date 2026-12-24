@@ -64,4 +64,7 @@ export class AccountDO extends DurableObject<Env> implements AccountApi {
   createVault(record: VaultRecord, createdBy: string): Promise<boolean> {
     return this.#account.createVault(record, createdBy);
   }
+  hasVault(vaultId: string): Promise<boolean> {
+    return this.#account.hasVault(vaultId);
+  }
 }

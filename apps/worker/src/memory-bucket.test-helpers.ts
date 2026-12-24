@@ -1,0 +1,95 @@
+// An in-memory R2 bucket for tests: the `BlobStore` subset of `R2Bucket`,
+// including R2's write-once `If-None-Match: *` conditional put.
+
+import type {
+  BlobBody,
+  BlobInfo,
+  BlobList,
+  BlobPutOptions,
+  BlobStore,
+} from "./blobs.ts";
+
+interface StoredObject {
+  bytes: Uint8Array;
+  uploaded: Date;
+  contentType: string;
+}
+
+export class MemoryBucket implements BlobStore {
+  readonly objects = new Map<string, StoredObject>();
+  /** Every key passed to `delete`, in order. */
+  readonly deletedKeys: string[] = [];
+
+  /** @param pageSize keys per `list` page (R2's is 1000). */
+  constructor(
+    private readonly pageSize = 1000,
+    private readonly now: () => Date = () => new Date(0),
+  ) {}
+
+  async head(key: string): Promise<BlobInfo | null> {
+    const object = this.objects.get(key);
+    return object ? info(object) : null;
+  }
+
+  async get(key: string): Promise<BlobBody | null> {
+    const object = this.objects.get(key);
+    if (!object) return null;
+    return { ...info(object), body: new Blob([object.bytes]).stream() };
+  }
+
+  async put(
+    key: string,
+    value: ArrayBuffer,
+    options: BlobPutOptions,
+  ): Promise<BlobInfo | null> {
+    const conditions = [...options.onlyIf.keys()];
+    if (
+      conditions.length !== 1 ||
+      options.onlyIf.get("If-None-Match") !== "*"
+    ) {
+      throw new Error(`MemoryBucket supports only If-None-Match: *`);
+    }
+    if (this.objects.has(key)) return null;
+    const object = {
+      bytes: new Uint8Array(value.slice(0)),
+      uploaded: this.now(),
+      contentType: options.httpMetadata.contentType,
+    };
+    this.objects.set(key, object);
+    return info(object);
+  }
+
+  async delete(keys: string[]): Promise<void> {
+    if (keys.length > 1000) throw new Error("R2 deletes at most 1000 keys");
+    for (const key of keys) {
+      this.deletedKeys.push(key);
+      this.objects.delete(key);
+    }
+  }
+
+  async list(options: { prefix: string; cursor?: string }): Promise<BlobList> {
+    // Like R2's, the cursor is a position in key order (here: the last key
+    // returned), so deletes between pages do not shift later pages.
+    const after = options.cursor;
+    const keys = [...this.objects.keys()]
+      .filter((k) => k.startsWith(options.prefix))
+      .filter((k) => after === undefined || k > after)
+      .sort();
+    const page = keys.slice(0, this.pageSize);
+    const truncated = page.length < keys.length;
+    return {
+      objects: page.map((key) => ({ key })),
+      truncated,
+      cursor: truncated ? page.at(-1) : undefined,
+    };
+  }
+
+  /** The stored bytes at `key`, or `undefined`. */
+  bytes(key: string): Uint8Array | undefined {
+    return this.objects.get(key)?.bytes;
+  }
+}
+
+function info(object: StoredObject): BlobInfo {
+  return { size: object.bytes.byteLength, uploaded: object.uploaded };
+}

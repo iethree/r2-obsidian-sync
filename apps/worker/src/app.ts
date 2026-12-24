@@ -4,9 +4,10 @@
 import { accountRoutes } from "./account-routes.ts";
 import { isPreflight, preflight, withCors } from "./cors.ts";
 import { createRouter, type Route, type Services } from "./router.ts";
+import { vaultRoutes } from "./vault-routes.ts";
 
-/** Every API route. VaultDO's routes join this list. */
-export const apiRoutes: readonly Route[] = [...accountRoutes];
+/** Every API route. */
+export const apiRoutes: readonly Route[] = [...accountRoutes, ...vaultRoutes];
 
 const router = createRouter(apiRoutes);
 
