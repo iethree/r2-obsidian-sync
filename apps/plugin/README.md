@@ -39,7 +39,8 @@ runtime only connect those modules to Obsidian.
 | `status.ts`        | What the status bar shows                                                       |
 | `settings.ts`      | `data.json`: defaults and validation                                            |
 | `settings-tab.ts`  | The settings tab, built from sections                                           |
-| `ui/`              | The setup, unlock and conflicts modals                                          |
+| `text-diff.ts`     | Text detection and line diffs for the file history modal                        |
+| `ui/`              | The setup, unlock, conflicts and file history modals                            |
 
 ## Behaviour
 
@@ -63,6 +64,16 @@ runtime only connect those modules to Obsidian.
   `fileManager.renameFile`. The device that made the rename already updated
   the links, and those edits arrive as commits of their own. Deletes go
   through `fileManager.trashFile`, so they follow the user's trash setting.
+- **Version history** (`ui/history-modal.ts`, over `src/sync/history.ts`):
+  "Show file history" (a command, and "Show sync history" in the file menu)
+  lists every version of the file with its time, device and size. Selecting
+  one shows a preview, or for text a diff against the current file. "Restore
+  this version" writes it back and pushes it as a new version; history is
+  never rewritten. If the file has local edits, they are pushed first so they
+  stay in history; if that fails, the restore stops. "Restore a deleted file"
+  lists files deleted and not recreated, and restores the last version of
+  the chosen one to its old path, or to `name (restored).ext` if that path is
+  taken.
 
 ## Extension points
 

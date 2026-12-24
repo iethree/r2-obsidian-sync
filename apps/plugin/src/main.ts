@@ -36,9 +36,14 @@ import { statusView, type StatusView } from "./status.ts";
 import type { SyncEvent } from "./sync/engine.ts";
 import { SyncEngine } from "./sync/engine.ts";
 import { HttpApiClient, type HttpTransport } from "./sync/http-api.ts";
+import { VersionHistory } from "./sync/history.ts";
 import { IndexedDbIndexStore } from "./sync/index-store.ts";
 import { requestUrlTransport } from "./transport.ts";
 import { ConflictsModal, type ConflictEntry } from "./ui/conflicts-modal.ts";
+import {
+  type HistoryDeps,
+  registerHistoryCommands,
+} from "./ui/history-modal.ts";
 import { SetupModal } from "./ui/setup-modal.ts";
 import { UnlockModal } from "./ui/unlock-modal.ts";
 import {
@@ -56,6 +61,8 @@ interface OpenSession {
   session: SyncSession;
   index: IndexedDbIndexStore;
   keys: VaultSubkeys;
+  history: VersionHistory;
+  vault: ObsidianVaultAdapter;
 }
 
 export default class R2SyncPlugin extends Plugin {
@@ -117,6 +124,7 @@ export default class R2SyncPlugin extends Plugin {
       name: "Show sync conflicts",
       callback: () => new ConflictsModal(this.app, this).open(),
     });
+    registerHistoryCommands(this);
 
     this.addSettingTab(new SyncSettingTab(this.app, this));
 
@@ -170,6 +178,25 @@ export default class R2SyncPlugin extends Plugin {
       this.manifest.dir ??
       `${this.app.vault.configDir}/plugins/${this.manifest.id}`
     );
+  }
+
+  /** What the version history UI needs; `null` while locked. */
+  historyDeps(): HistoryDeps | null {
+    const current = this.current;
+    if (!current) return null;
+    const { session } = current;
+    return {
+      history: current.history,
+      vault: current.vault,
+      deviceId: this.settings.deviceId,
+      sync: {
+        notifyChange: (path) => session.fileChanged(path),
+        flush: () => session.flush(),
+        get pendingPaths() {
+          return session.engine.pendingPaths;
+        },
+      },
+    };
   }
 
   get unlockStore(): UnlockStore {
@@ -476,21 +503,23 @@ export default class R2SyncPlugin extends Plugin {
     // One index per vault instance: two Obsidian vaults on this device that
     // sync the same remote vault must not share one.
     const index = await IndexedDbIndexStore.open(`${s.vaultId}.${s.deviceId}`);
+    const vault = new ObsidianVaultAdapter(this.app, {
+      includeConfig: () => this.settings.syncConfig,
+      skipFolder: (path) => this.isExcluded(path),
+    });
+    const api = new HttpApiClient({
+      baseUrl: s.serverUrl,
+      deviceToken: s.deviceToken,
+      transport: this.transport,
+    });
     let engine: SyncEngine;
     try {
       engine = await SyncEngine.open({
         vaultId: s.vaultId,
         deviceId: s.deviceId,
         keys,
-        vault: new ObsidianVaultAdapter(this.app, {
-          includeConfig: () => this.settings.syncConfig,
-          skipFolder: (path) => this.isExcluded(path),
-        }),
-        api: new HttpApiClient({
-          baseUrl: s.serverUrl,
-          deviceToken: s.deviceToken,
-          transport: this.transport,
-        }),
+        vault,
+        api,
         index,
         debounce: {
           quietMs: s.debounceQuietMs,
@@ -519,7 +548,8 @@ export default class R2SyncPlugin extends Plugin {
       onEvent: (event) => this.onSyncEvent(event),
       onError: (error) => console.warn("r2os: sync failed", error),
     });
-    this.current = { session, index, keys };
+    const history = new VersionHistory({ vaultId: s.vaultId, keys, api });
+    this.current = { session, index, keys, history, vault };
     this.refreshStatus();
     void session.start();
   }

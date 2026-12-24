@@ -17,3 +17,121 @@
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-s);
 }
+
+/* File history modal (src/ui/history-modal.ts) */
+
+.r2os-history-modal {
+  width: min(960px, 95vw);
+}
+
+.r2os-history {
+  display: flex;
+  gap: var(--size-4-4);
+  height: min(70vh, 640px);
+}
+
+.r2os-history-list {
+  flex: 0 0 260px;
+  overflow-y: auto;
+  border-right: 1px solid var(--background-modifier-border);
+  padding-right: var(--size-4-2);
+}
+
+.r2os-history-item {
+  padding: var(--size-4-2);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+
+.r2os-history-item:hover {
+  background: var(--background-modifier-hover);
+}
+
+.r2os-history-item.is-selected {
+  background: var(--background-modifier-active-hover);
+}
+
+.r2os-history-time {
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-semibold);
+}
+
+.r2os-history-meta,
+.r2os-history-empty,
+.r2os-history-caption,
+.r2os-suggestion-note {
+  display: block;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.r2os-history-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.r2os-history-bar {
+  display: flex;
+  gap: var(--size-4-2);
+  align-items: center;
+  margin-bottom: var(--size-4-2);
+}
+
+.r2os-history-bar button.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.r2os-history-spacer {
+  flex: 1;
+}
+
+.r2os-history-view {
+  flex: 1 1 auto;
+  overflow: auto;
+  user-select: text;
+}
+
+.r2os-history-text,
+.r2os-history-diff {
+  margin: 0;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.r2os-diff-added {
+  background: rgba(var(--color-green-rgb), 0.15);
+}
+
+.r2os-diff-removed {
+  background: rgba(var(--color-red-rgb), 0.15);
+}
+
+.r2os-diff-skipped {
+  color: var(--text-faint);
+  font-style: italic;
+}
+
+/* Phones: list above the detail. */
+@media (max-width: 600px) {
+  .r2os-history {
+    flex-direction: column;
+    height: auto;
+  }
+
+  .r2os-history-list {
+    flex: 0 0 auto;
+    max-height: 35vh;
+    border-right: none;
+    border-bottom: 1px solid var(--background-modifier-border);
+    padding: 0 0 var(--size-4-2) 0;
+  }
+
+  .r2os-history-view {
+    max-height: 45vh;
+  }
+}

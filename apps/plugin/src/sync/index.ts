@@ -7,6 +7,7 @@ export * from "./codec.ts";
 export * from "./conflict.ts";
 export * from "./engine.ts";
 export * from "./errors.ts";
+export * from "./history.ts";
 export * from "./http-api.ts";
 export * from "./index-store.ts";
 export * from "./merge.ts";

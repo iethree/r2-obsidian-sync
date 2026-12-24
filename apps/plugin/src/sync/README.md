@@ -18,6 +18,7 @@ and a fake server.
 | `codec.ts`       | Sealing and opening commits and checkpoints; SHA-256                                 |
 | `conflict.ts`    | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
 | `merge.ts`       | `mergeResolver`: the default, a three-way merge for text files                       |
+| `history.ts`     | `VersionHistory`: versions and deleted files from the log; `restoreVersion`          |
 | `testing/`       | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
 
 ## Wiring it up
@@ -109,3 +110,32 @@ local `syncedSha256`, and the question is whether the local file moved on.
   rename is then pushed as a rename of the remote version.
 - **Same content on both sides:** no conflict; the index adopts the remote
   version.
+
+## Version history
+
+Plan §6.5. `VersionHistory` (`history.ts`) is separate from the engine and only
+reads from the server. It decrypts the commit log once, then fetches only the
+commits after the last one it saw, and tracks each file from its first put to
+its delete, following renames.
+
+- `versions(path)`: every version of the file at `path`, newest first, with
+  seq, time, device, size, SHA-256 and chunks. It includes the file's versions
+  under earlier names and versions of files deleted at `path` before it. A
+  rename adds a version with the same content and `kind: "rename"`.
+- `deletedFiles()`: files whose last change was a delete and whose path is
+  still free, one per path, with the version before the delete.
+- `content(version)`: downloads, decrypts and checks a version. Throws
+  `VersionUnavailableError` if GC deleted its chunks.
+
+If GC pruned the start of the log (a 410), history starts from the latest
+checkpoint: its files appear as versions with `kind: "checkpoint"` and no
+device, and `startSeq` says where history begins. If the server's log is
+shorter than what was replayed, history is rebuilt; the engine reports the
+rollback.
+
+`restoreVersion` writes a version's content back to the vault and pushes it
+through the normal push path, so it lands as a new commit on top of the
+current one. A file already at the path is pushed first, so unsynced edits
+stay in history; if they cannot be pushed it throws `UnsyncedChangesError` and
+writes nothing. `restoreDeleted` restores a deleted file to its old path, or
+to `name (restored).ext` if another file took it.
