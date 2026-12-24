@@ -57,13 +57,18 @@ parameters.
 It matches draft-connolly-cfrg-xwing-kem-11: `src/xwing.test.ts` passes the
 draft's Appendix C vectors (`src/testdata/`).
 
-**Argon2id:** the defaults are m = 64 MiB, t = 3, p = 1, with a 16-byte salt.
-The parameters are stored with the wrap and bound into its AAD. hash-wasm
-computes Argon2id when WebAssembly is available. Otherwise `@noble/hashes`
-computes it in pure JS, for example in iOS Lockdown Mode.
+**Argon2id:** the defaults are m = 64 MiB, t = 3, p = 1, with a 16-byte salt,
+chosen to unlock in about 1–2 s on a mid-range phone (the reasoning and the
+measurements are at `DEFAULT_KDF_COST` in `src/kdf.ts`). The parameters are
+stored with the wrap and bound into its AAD, so new defaults apply only to new
+keyrings. hash-wasm computes Argon2id when WebAssembly is available. Otherwise
+`@noble/hashes` computes it in pure JS, for example in iOS Lockdown Mode.
+`detectArgon2Backend()` says which one this device uses.
 
 ## Benchmark
 
 `bun run bench` (in this directory) times Argon2id on both backends, and 4 MiB
 chunk encryption and decryption. `runBenchmark()` is exported, so the plugin
-can run the benchmark on a phone.
+can run the benchmark on a phone: its "Run crypto benchmark" command does
+(see [docs/mobile-testing.md](../../docs/mobile-testing.md)). Pass `"auto"` as
+a backend to time the one unlocking would use; the result names it.

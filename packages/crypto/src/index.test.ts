@@ -19,6 +19,7 @@ test("the entry point exports the public API", () => {
     "splitIntoChunks",
     "padmeLength",
     "runBenchmark",
+    "detectArgon2Backend",
   ]) {
     expect(typeof (crypto as Record<string, unknown>)[name]).toBe("function");
   }

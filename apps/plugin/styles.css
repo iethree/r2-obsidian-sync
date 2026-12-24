@@ -139,3 +139,18 @@
 .r2os-warning .setting-item-name {
   color: var(--text-warning);
 }
+
+/* Crypto benchmark modal (src/ui/benchmark-modal.ts) */
+
+.r2os-benchmark {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  max-height: 50vh;
+  overflow: auto;
+  padding: var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+}

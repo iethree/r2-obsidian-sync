@@ -132,3 +132,20 @@ test("wake reconnects at once if the socket is down, and not if it is up", async
   hs.wake();
   expect(sockets).toHaveLength(2);
 });
+
+test("wake replaces an open socket that has gone quiet, as after a long suspend", async () => {
+  hs.start();
+  last().open();
+  // Pongs keep it fresh.
+  await clock.advance(30_000);
+  last().message(WS_PONG);
+  await clock.advance(30_000);
+  hs.wake();
+  expect(sockets).toHaveLength(1);
+  // Suspended: still "open", but nothing comes back for two ping intervals.
+  await clock.advance(60_000);
+  expect(last().readyState).toBe(1);
+  hs.wake();
+  expect(sockets).toHaveLength(2);
+  expect(sockets[0]!.closed).toBe(true);
+});

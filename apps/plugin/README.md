@@ -25,25 +25,26 @@ package's build script and fails if the bundle requires anything other than
 The Obsidian-free modules have tests. The modules that import `obsidian` at
 runtime only connect those modules to Obsidian.
 
-| File                  | What it holds                                                                     |
-| --------------------- | --------------------------------------------------------------------------------- |
-| `main.ts`             | The `Plugin`: events, timers, commands, status bar, unlock and lock               |
-| `session.ts`          | `SyncSession`: the engine plus the push and pull triggers (§6.2, §6.3)            |
-| `account.ts`          | Enrolment, creating and unlocking the account, the vault registry (§6.1)          |
-| `keyring.ts`          | Converts the keyring and device wraps between crypto's bytes and protocol JSON    |
-| `devices.ts`          | Device keys, pairing, revocation, MK rotation, the vault key commitment (§3.2)    |
-| `vault-adapter.ts`    | The engine's `VaultAdapter` over `app.vault`, `fileManager` and `vault.adapter`   |
-| `transport.ts`        | The engine's `HttpTransport` over `requestUrl`                                    |
-| `head-socket.ts`      | The head-notification WebSocket, with reconnects and pings                        |
-| `exclusions.ts`       | The `isExcluded` filter (§6.4)                                                    |
-| `device-key-store.ts` | The device's X-Wing seed in Obsidian's secret storage                             |
-| `status.ts`           | What the status bar shows                                                         |
-| `settings.ts`         | `data.json`: defaults and validation                                              |
-| `settings-tab.ts`     | The settings tab, built from sections                                             |
-| `text-diff.ts`        | Text detection and line diffs for the file history modal                          |
-| `gc-summary.ts`       | The text of the cleanup (GC) dry run and result                                   |
-| `ui/`                 | Setup, unlock, conflicts, history, cleanup, pairing and rotation modals; sections |
-| `testing/`            | `FakeAccountServer`: the account routes in memory, for the tests                  |
+| File                  | What it holds                                                                   |
+| --------------------- | ------------------------------------------------------------------------------- |
+| `main.ts`             | The `Plugin`: events, timers, commands, status bar, unlock and lock             |
+| `session.ts`          | `SyncSession`: the engine plus the push and pull triggers (§6.2, §6.3)          |
+| `account.ts`          | Enrolment, creating and unlocking the account, the vault registry (§6.1)        |
+| `keyring.ts`          | Converts the keyring and device wraps between crypto's bytes and protocol JSON  |
+| `devices.ts`          | Device keys, pairing, revocation, MK rotation, the vault key commitment (§3.2)  |
+| `vault-adapter.ts`    | The engine's `VaultAdapter` over `app.vault`, `fileManager` and `vault.adapter` |
+| `transport.ts`        | The engine's `HttpTransport` over `requestUrl`                                  |
+| `head-socket.ts`      | The head-notification WebSocket, with reconnects and pings                      |
+| `exclusions.ts`       | The `isExcluded` filter (§6.4)                                                  |
+| `device-key-store.ts` | The device's X-Wing seed in Obsidian's secret storage                           |
+| `status.ts`           | What the status bar shows                                                       |
+| `progress-notice.ts`  | Notices for long syncs: live on mobile, a summary everywhere                    |
+| `settings.ts`         | `data.json`: defaults and validation                                            |
+| `settings-tab.ts`     | The settings tab, built from sections                                           |
+| `text-diff.ts`        | Text detection and line diffs for the file history modal                        |
+| `gc-summary.ts`       | The text of the cleanup (GC) dry run and result                                 |
+| `ui/`                 | Setup, unlock, conflicts, history, cleanup, pairing, rotation, benchmark modals |
+| `testing/`            | `FakeAccountServer`: the account routes in memory, for the tests                |
 
 ## Behaviour
 
@@ -89,8 +90,28 @@ runtime only connect those modules to Obsidian.
   after the debounce, and at once when the app goes to the background
   (`visibilitychange`) or quits.
 - **Pull**: on unlock (with a scan for offline edits), on a WebSocket head, every
-  60 s, and when the app returns to the foreground. With config sync on, the
-  60 s tick also scans, since vault events do not cover `.obsidian/`.
+  60 s, and when the app returns to the foreground or the network comes back
+  (`online`). Those last two also push anything still pending, such as a
+  background flush the OS cut short. With config sync on, the 60 s tick also
+  scans, since vault events do not cover `.obsidian/`. On resume, the head
+  socket reconnects if it has heard nothing for two ping intervals, since a
+  suspended phone can leave a dead socket that still reads as open.
+- **Progress** (`src/sync/progress.ts`): a `ProgressMeter` wraps the engine's
+  `VaultAdapter` and `ApiClient` and counts files read and written, chunks
+  uploaded out of those the server asked for, and bytes. Once a run is long
+  (20 files, 3 chunks or 8 MiB), the status bar shows the counts, for example
+  `Sync: ↑ 12/40 · 48 MiB`. Obsidian mobile has no status bar, so there a
+  notice shows them instead. A long run that took 10 s or more, or that showed
+  the notice, ends with a "Sync finished." summary.
+- **Memory** (plan §6.6): Obsidian's mobile adapter has no ranged read, so a
+  pushed file is in memory once; its chunks are views into it, and each upload
+  slot (3) encrypts one chunk just before sending it. A pulled file is
+  assembled in one buffer (`src/sync/assemble.ts`). `src/sync/large-file.test.ts`
+  checks this with a 48 MiB file.
+- **Crypto benchmark** (`ui/benchmark-modal.ts`): the command "Run crypto
+  benchmark (debug)" runs `@r2os/crypto`'s `runBenchmark()` and shows which
+  Argon2 backend unlocking uses. See
+  [docs/mobile-testing.md](../../docs/mobile-testing.md).
 - **Remote changes**: renames are applied with `vault.rename`, not
   `fileManager.renameFile`. The device that made the rename already updated
   the links, and those edits arrive as commits of their own. Deletes go

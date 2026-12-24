@@ -8,13 +8,14 @@
 // server. It replays the log once, then fetches only the commits after the
 // last one it saw.
 
-import { decryptChunk, type VaultSubkeys } from "@r2os/crypto";
+import type { VaultSubkeys } from "@r2os/crypto";
 import type { CheckpointInfo, Commit } from "@r2os/protocol";
 import { type ApiClient, ApiError, type GcApiClient } from "./api.ts";
+import { downloadChunks } from "./assemble.ts";
 import { decodeCheckpoint, decodeCommit, sha256Hex } from "./codec.ts";
 import { IntegrityError, ProtocolError, SyncError } from "./errors.ts";
 import type { VaultAdapter } from "./types.ts";
-import { concatBytes, mapLimit, Mutex } from "./util.ts";
+import { Mutex } from "./util.ts";
 
 /** One version of a file: its content as of commit (or checkpoint) `seq`. */
 export interface FileVersionInfo {
@@ -159,24 +160,15 @@ export class VersionHistory {
    * `VersionUnavailableError` if GC deleted its chunks.
    */
   async content(version: FileVersionInfo): Promise<Uint8Array> {
-    const { api, keys, vaultId } = this.o;
-    let parts: Uint8Array[];
+    let data: Uint8Array;
     try {
-      parts = await mapLimit(version.chunks, this.o.concurrency, async (id) =>
-        decryptChunk(keys, vaultId, id, await api.getChunk(vaultId, id)),
-      );
+      data = await downloadChunks(this.o, version);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         throw new VersionUnavailableError(version);
       }
       throw e;
     }
-    const data =
-      parts.length === 0
-        ? new Uint8Array(0)
-        : parts.length === 1
-          ? parts[0]!
-          : concatBytes(parts);
     if (data.length !== version.size || sha256Hex(data) !== version.sha256) {
       throw new IntegrityError(
         `version ${version.seq} of ${version.path} does not match ${version.sha256}`,

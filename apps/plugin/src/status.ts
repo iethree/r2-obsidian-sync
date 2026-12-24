@@ -3,6 +3,11 @@
 
 import { ApiError } from "./sync/api.ts";
 import { RollbackError } from "./sync/errors.ts";
+import {
+  describeProgress,
+  isLongRun,
+  type ProgressSnapshot,
+} from "./sync/progress.ts";
 import { NetworkError } from "./transport.ts";
 
 export type SyncStatus =
@@ -24,6 +29,8 @@ export interface StatusInput {
   problem: Problem | null;
   /** Conflict copies the user has not looked at yet. */
   conflicts: number;
+  /** Counts for the current run; shown while syncing, once it is long. */
+  progress?: ProgressSnapshot | null;
 }
 
 export interface StatusView {
@@ -73,6 +80,14 @@ export function statusView(i: StatusInput): StatusView {
     conflict: `${i.conflicts} conflict${i.conflicts === 1 ? "" : "s"}. Click to review.`,
     synced: "Up to date. Click to sync now.",
   }[status];
+  if (status === "syncing" && i.progress && isLongRun(i.progress)) {
+    const p = describeProgress(i.progress);
+    return {
+      status,
+      text: `Sync: ${p.short}`,
+      tooltip: [...p.lines, tooltip].join("\n"),
+    };
+  }
   return { status, text: TEXT[status], tooltip };
 }
 

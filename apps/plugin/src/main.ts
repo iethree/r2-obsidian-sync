@@ -5,6 +5,7 @@
 
 import {
   Notice,
+  Platform,
   Plugin,
   requestUrl,
   type TAbstractFile,
@@ -41,6 +42,7 @@ import {
 } from "./account.ts";
 import { exclusionFilter } from "./exclusions.ts";
 import { HeadSocket } from "./head-socket.ts";
+import { ProgressNotices } from "./progress-notice.ts";
 import { SyncSession } from "./session.ts";
 import { type PluginSettings, isConfigured, loadSettings } from "./settings.ts";
 import {
@@ -55,7 +57,9 @@ import type { GcOptions } from "./sync/gc.ts";
 import { HttpApiClient, type HttpTransport } from "./sync/http-api.ts";
 import { VersionHistory } from "./sync/history.ts";
 import { IndexedDbIndexStore } from "./sync/index-store.ts";
+import { ProgressMeter } from "./sync/progress.ts";
 import { requestUrlTransport } from "./transport.ts";
+import { registerBenchmarkCommand } from "./ui/benchmark-modal.ts";
 import { ConflictsModal, type ConflictEntry } from "./ui/conflicts-modal.ts";
 import { GcModal } from "./ui/gc-modal.ts";
 import {
@@ -77,6 +81,8 @@ interface OpenSession {
   keys: VaultSubkeys;
   history: VersionHistory;
   vault: ObsidianVaultAdapter;
+  /** Counts for long syncs (plan §6.6). */
+  meter: ProgressMeter;
 }
 
 export default class R2SyncPlugin extends Plugin {
@@ -92,6 +98,11 @@ export default class R2SyncPlugin extends Plugin {
   private isExcluded: (path: string) => boolean = () => true;
   private readonly sections: SettingsSection[] = [];
   private restartTimer: number | null = null;
+  private readonly progressNotices = new ProgressNotices({
+    show: (message, ms) => new Notice(message, ms),
+    // Obsidian mobile shows no status bar.
+    live: Platform.isMobile,
+  });
 
   override async onload(): Promise<void> {
     this.settings = loadSettings(await this.loadData());
@@ -150,6 +161,7 @@ export default class R2SyncPlugin extends Plugin {
       callback: () => new ConflictsModal(this.app, this).open(),
     });
     registerHistoryCommands(this);
+    registerBenchmarkCommand(this);
 
     this.addSettingTab(new SyncSettingTab(this.app, this));
 
@@ -165,6 +177,10 @@ export default class R2SyncPlugin extends Plugin {
       if (!session) return;
       if (document.visibilityState === "hidden") void session.hidden();
       else void session.visible();
+    });
+    // Back online: pull, and push what failed while offline.
+    this.registerDomEvent(window, "online", () => {
+      void this.current?.session.visible();
     });
     this.registerInterval(
       window.setInterval(
@@ -306,6 +322,11 @@ export default class R2SyncPlugin extends Plugin {
 
   refreshStatus(): void {
     const session = this.current?.session;
+    const meter = this.current?.meter;
+    const active = session ? session.busy || session.pending > 0 : false;
+    const finished = meter?.settle(active) ?? null;
+    const progress = active && meter ? meter.snapshot() : null;
+    this.progressNotices.update(progress, finished);
     const view = statusView({
       configured: isConfigured(this.settings),
       unlocked: this.unlocked,
@@ -313,6 +334,7 @@ export default class R2SyncPlugin extends Plugin {
       pending: session?.pending ?? 0,
       problem: session?.problem ?? null,
       conflicts: this.conflicts.length,
+      progress,
     });
     if (this.view?.text === view.text && this.view.tooltip === view.tooltip) {
       return;
@@ -723,14 +745,15 @@ export default class R2SyncPlugin extends Plugin {
       deviceToken: s.deviceToken,
       transport: this.transport,
     });
+    const meter = new ProgressMeter({ onChange: () => this.refreshStatus() });
     let engine: SyncEngine;
     try {
       engine = await SyncEngine.open({
         vaultId: s.vaultId,
         deviceId: s.deviceId,
         keys,
-        vault,
-        api,
+        vault: meter.vault(vault),
+        api: meter.api(api),
         index,
         debounce: {
           quietMs: s.debounceQuietMs,
@@ -761,7 +784,7 @@ export default class R2SyncPlugin extends Plugin {
       onError: (error) => console.warn("r2os: sync failed", error),
     });
     const history = new VersionHistory({ vaultId: s.vaultId, keys, api });
-    this.current = { session, index, keys, history, vault };
+    this.current = { session, index, keys, history, vault, meter };
     this.refreshStatus();
     void session.start();
   }
@@ -770,6 +793,7 @@ export default class R2SyncPlugin extends Plugin {
     const current = this.current;
     if (!current) return;
     this.current = null;
+    this.progressNotices.dispose();
     current.session.stop();
     // A push may still be running; close the index once it settles.
     void current.session.engine.idle().finally(() => {

@@ -7,7 +7,6 @@
 
 import {
   chunkId,
-  decryptChunk,
   encryptChunk,
   randomBytes,
   splitIntoChunks,
@@ -25,6 +24,7 @@ import {
   CheckpointWriter,
   DEFAULT_CHECKPOINT_INTERVAL,
 } from "./checkpoints.ts";
+import { downloadChunks } from "./assemble.ts";
 import {
   decodeCheckpoint,
   decodeCommit,
@@ -60,7 +60,7 @@ import {
   systemClock,
   type VaultAdapter,
 } from "./types.ts";
-import { chunked, concatBytes, mapLimit, Mutex } from "./util.ts";
+import { chunked, mapLimit, Mutex } from "./util.ts";
 
 export interface SyncEngineOptions {
   vaultId: string;
@@ -512,11 +512,7 @@ export class SyncEngine {
     size: number;
     chunks: string[];
   }) {
-    const { api, keys, vaultId } = this.o;
-    const parts = await mapLimit(v.chunks, this.o.concurrency, async (id) =>
-      decryptChunk(keys, vaultId, id, await api.getChunk(vaultId, id)),
-    );
-    const data = parts.length === 1 ? parts[0]! : concatBytes(parts);
+    const data = await downloadChunks(this.o, v);
     if (data.length !== v.size || sha256Hex(data) !== v.sha256) {
       throw new IntegrityError(`downloaded file does not match ${v.sha256}`);
     }

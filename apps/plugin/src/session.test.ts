@@ -236,6 +236,43 @@ describe("pull triggers", () => {
     expect(h.vault.text("x.md")).toBe("x");
   });
 
+  test("visible pushes what a background flush could not, without waiting for the retry", async () => {
+    // The OS cuts the network as the app goes to the background.
+    let down = false;
+    const base = server.client("device-A0000");
+    const api: ApiClient = {
+      ...base,
+      missingChunks: async (...args) => {
+        if (down) throw new NetworkError(new Error("suspended"));
+        return base.missingChunks(...args);
+      },
+    };
+    const h = await harness({ api });
+    await h.session.start();
+    await h.vault.writeText("a.md", "typed before leaving");
+    await h.settle();
+    down = true;
+    await h.session.hidden();
+    expect(h.session.problem?.kind).toBe("offline");
+    expect(h.session.pending).toBe(1);
+    // Back in the foreground, well before the engine's 30 s retry.
+    down = false;
+    await clock.advance(1000);
+    await h.session.visible();
+    expect(server.head(vaultId)).toBe(1);
+    expect(h.session.pending).toBe(0);
+    expect(h.session.problem).toBeNull();
+  });
+
+  test("visible with nothing pending only pulls", async () => {
+    const h = await harness();
+    await h.session.start();
+    const n = server.stats.missingChunks;
+    await h.session.visible();
+    expect(server.stats.missingChunks).toBe(n);
+    expect(server.head(vaultId)).toBe(0);
+  });
+
   test("tick pulls, and scans too when asked (config sync)", async () => {
     let scan = false;
     const h = await harness({ session: { scanOnTick: () => scan } });

@@ -37,6 +37,7 @@ export {
   argon2id,
   DEFAULT_KDF_COST,
   deriveKeyFromPassphrase,
+  detectArgon2Backend,
   KDF_LIMITS,
   type KdfParams,
   kdfParamsId,

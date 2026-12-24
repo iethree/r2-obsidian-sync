@@ -42,6 +42,8 @@ export class HeadSocket {
   private delay: number;
   private reconnectTimer: unknown = null;
   private pingTimer: unknown = null;
+  /** When the socket last opened or got a message. */
+  private lastHeard = 0;
   private readonly clock: Clock;
   private readonly connectFn: SocketFactory;
 
@@ -75,11 +77,17 @@ export class HeadSocket {
   }
 
   /**
-   * Reconnects now unless the socket is open, for example when the app
-   * returns to the foreground after the OS dropped the connection.
+   * Reconnects now unless the socket is open and alive, for example when the
+   * app returns to the foreground after the OS dropped the connection. A
+   * phone that suspends the app can leave a socket that still reads as open
+   * but is dead, so an open socket that has not heard from the server (a
+   * message or a pong) for two ping intervals is replaced too.
    */
   wake(): void {
-    if (this.stopped || this.connected) return;
+    if (this.stopped) return;
+    const fresh =
+      this.clock.now() - this.lastHeard < 2 * (this.o.pingMs ?? 30_000);
+    if (this.connected && fresh) return;
     this.stop();
     this.delay = this.o.minDelayMs ?? 1000;
     this.start();
@@ -95,10 +103,12 @@ export class HeadSocket {
     }
     this.socket = s;
     s.onopen = () => {
+      this.lastHeard = this.clock.now();
       this.delay = this.o.minDelayMs ?? 1000;
       this.schedulePing();
     };
     s.onmessage = (ev) => {
+      this.lastHeard = this.clock.now();
       if (typeof ev.data !== "string" || ev.data === WS_PONG) return;
       let head: number;
       try {

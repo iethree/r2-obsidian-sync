@@ -32,6 +32,38 @@ describe("statusView", () => {
     ).toBe("error");
   });
 
+  test("a long run shows its progress while syncing, a short one does not", () => {
+    const progress = {
+      filesRead: 0,
+      bytesRead: 0,
+      filesWritten: 40,
+      bytesWritten: 20 * 1024 * 1024,
+      chunksToUpload: 0,
+      chunksUploaded: 0,
+      bytesUploaded: 0,
+      chunksDownloaded: 45,
+      bytesDownloaded: 20 * 1024 * 1024,
+    };
+    const view = statusView({ ...idle, busy: true, progress });
+    expect(view.status).toBe("syncing");
+    expect(view.text).toBe("Sync: ↓ 40 files · 20 MiB");
+    expect(view.tooltip).toBe("Downloaded 40 files (20 MiB)\nSyncing…");
+    const small = { ...progress, filesWritten: 1, chunksDownloaded: 1 };
+    small.bytesWritten = small.bytesDownloaded = 10;
+    expect(statusView({ ...idle, busy: true, progress: small }).text).toBe(
+      "Sync: syncing",
+    );
+    // A problem still outranks progress.
+    expect(
+      statusView({
+        ...idle,
+        busy: true,
+        progress,
+        problem: { kind: "offline", message: "x" },
+      }).text,
+    ).toBe("Sync: offline");
+  });
+
   test("precedence: setup > locked > problem > syncing > conflict", () => {
     const all: StatusInput = {
       configured: true,

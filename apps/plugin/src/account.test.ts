@@ -103,6 +103,30 @@ describe("account", () => {
     expect(await unlockAccount(b, "correct horse battery")).toEqual(created.mk);
   });
 
+  test("the Argon2id cost travels with the keyring, so it can be retuned", async () => {
+    // A cost other than the default: unlocking must read it from the
+    // keyring, not assume DEFAULT_KDF_COST (plan §3.2).
+    const a = await enrolledClient();
+    const created = await createAccount(
+      a,
+      "pw",
+      newKdfParams({ m: 128, t: 2, p: 1 }),
+    );
+    expect(server.keyring.keyring!.kdf).toMatchObject({
+      alg: "argon2id",
+      m: 128,
+      t: 2,
+      p: 1,
+    });
+    const b = await enrolledClient();
+    expect(await unlockAccount(b, "pw")).toEqual(created.mk);
+    // The parameters are bound into the wrap: editing them breaks it.
+    server.keyring.keyring!.kdf.t = 1;
+    await expect(unlockAccount(b, "pw")).rejects.toBeInstanceOf(
+      WrongPassphraseError,
+    );
+  });
+
   test("a wrong passphrase is WrongPassphraseError", async () => {
     const a = await enrolledClient();
     await createAccount(a, "correct horse battery", cheap());

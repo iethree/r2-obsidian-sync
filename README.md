@@ -10,6 +10,8 @@ encryption. See [spec.md](spec.md) for the requirements and
    `ADMIN_SECRET`, run `wrangler deploy` and find the Worker URL.
 2. [Install the plugin](docs/install.md): build it, install it by hand or with
    BRAT on desktop and mobile, set up the first device, and pair the others.
+3. [Test on phones](docs/mobile-testing.md): a manual checklist for iOS and
+   Android, including the crypto benchmark command.
 
 ## Layout
 

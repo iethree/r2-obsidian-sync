@@ -109,15 +109,25 @@ export class SyncSession {
     return this.run(() => this.engine.scan());
   }
 
-  /** The app went to the background (or is about to quit): push now. */
+  /**
+   * The app went to the background (or is about to quit): push now. A phone
+   * may suspend the app before this finishes; the changes stay queued (and
+   * saved in the index), and `visible` or the next start pushes them.
+   */
   hidden(): Promise<void> {
     return this.flush();
   }
 
-  /** The app returned to the foreground: reconnect and pull. */
-  visible(): Promise<void> {
+  /**
+   * The app returned to the foreground, or the network came back (plan §6.6:
+   * sync on resume). Reconnects the socket, pulls, then pushes whatever is
+   * still pending, such as a background flush the OS cut short. Without that
+   * push, those changes would wait for the engine's retry timer.
+   */
+  async visible(): Promise<void> {
     this.o.socket?.wake();
-    return this.pull();
+    await this.pull();
+    if (!this.stopped && this.pending > 0) await this.flush();
   }
 
   /** The 60 s fallback timer. */

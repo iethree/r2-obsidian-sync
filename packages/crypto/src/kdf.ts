@@ -28,7 +28,27 @@ export interface KdfParams {
 
 export const SALT_LENGTH = 16;
 
-/** m = 64 MiB, t = 3, p = 1. */
+/**
+ * m = 64 MiB, t = 3, p = 1: RFC 9106's second recommended option, with one
+ * lane because both backends run single-threaded (more lanes would cost the
+ * same time and add nothing). Chosen to unlock in about 1–2 s on a mid-range
+ * phone (plan §6.6, card #13):
+ *
+ * - wasm on an Apple M5 Pro: 91 ms (t = 2: 61 ms, t = 4: 127 ms,
+ *   m = 128 MiB t = 3: 191 ms); pure JS: 247 ms.
+ * - A published browser measurement puts m = 32 MB, t = 2 at about 155 ms on
+ *   a Pixel 8 and an iPhone 15. This cost is three times that work, so about
+ *   0.45 s on those phones (about 5x the M5 Pro), and 1–1.5 s on a mid-range
+ *   phone two to three times slower.
+ * - 64 MiB is also the most memory we want to ask of an older phone's
+ *   WebView for a few seconds.
+ *
+ * The JS fallback (WebAssembly blocked, as in iOS Lockdown Mode, which also
+ * turns off the JIT) is far slower; see docs/mobile-testing.md. The cost is
+ * stored in each keyring (`kdf`), so changing it here affects only keyrings
+ * made afterwards, and existing ones keep unlocking. The plugin's
+ * "Run crypto benchmark" command measures it on a real device.
+ */
 export const DEFAULT_KDF_COST = Object.freeze({ m: 64 * 1024, t: 3, p: 1 });
 
 /** Bounds enforced on parameters read from a keyring, so a bad keyring can't exhaust memory or CPU. */
@@ -138,4 +158,27 @@ export function deriveKeyFromPassphrase(
     32,
     backend,
   );
+}
+
+/**
+ * The backend that `"auto"` uses on this device: `"wasm"` if hash-wasm runs,
+ * else `"js"` (WebAssembly missing or blocked, for example in iOS Lockdown
+ * Mode). Runs a tiny Argon2id to find out.
+ */
+export async function detectArgon2Backend(): Promise<"wasm" | "js"> {
+  if (typeof WebAssembly !== "object") return "js";
+  try {
+    await argon2idWasm({
+      password: new Uint8Array(1),
+      salt: new Uint8Array(KDF_LIMITS.minSaltLength),
+      iterations: 1,
+      memorySize: 8,
+      parallelism: 1,
+      hashLength: 32,
+      outputType: "binary",
+    });
+    return "wasm";
+  } catch {
+    return "js";
+  }
 }
