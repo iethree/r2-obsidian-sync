@@ -1,0 +1,16 @@
+{
+  "name": "@r2os/e2e",
+  "version": "0.0.0",
+  "description": "End-to-end tests: sync engines against the Worker, in process",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@r2os/crypto": "workspace:*",
+    "@r2os/plugin": "workspace:*",
+    "@r2os/protocol": "workspace:*",
+    "@r2os/worker": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1"
+  }
+}

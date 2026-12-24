@@ -10,7 +10,7 @@ import type {
 } from "./blobs.ts";
 
 interface StoredObject {
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
   uploaded: Date;
   contentType: string;
 }

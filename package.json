@@ -6,7 +6,8 @@
     "packages/crypto",
     "packages/protocol",
     "apps/worker",
-    "apps/plugin"
+    "apps/plugin",
+    "tests/e2e"
   ],
   "scripts": {
     "test": "bun test",

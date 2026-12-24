@@ -53,6 +53,19 @@
         "zod": "^4.6.7",
       },
     },
+    "tests/e2e": {
+      "name": "@r2os/e2e",
+      "version": "0.0.0",
+      "dependencies": {
+        "@r2os/crypto": "workspace:*",
+        "@r2os/plugin": "workspace:*",
+        "@r2os/protocol": "workspace:*",
+        "@r2os/worker": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "^5.20261217.1",
+      },
+    },
   },
   "packages": {
     "@cloudflare/kv-asset-handler": ["@cloudflare/kv-asset-handler@0.5.1", "", {}, "sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww=="],
@@ -204,6 +217,8 @@
     "@poppinss/exception": ["@poppinss/exception@1.2.3", "", {}, "sha512-dCED+QRChTVatE9ibtoaxc+WkdzOSjYTKi/+uacHWIsfodVfpsueo3+DKpgU5Px8qXjgmXkSvhXvSCz3fnP9lw=="],
 
     "@r2os/crypto": ["@r2os/crypto@workspace:packages/crypto"],
+
+    "@r2os/e2e": ["@r2os/e2e@workspace:tests/e2e"],
 
     "@r2os/plugin": ["@r2os/plugin@workspace:apps/plugin"],
 

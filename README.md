@@ -14,6 +14,7 @@ A [Bun workspaces](https://bun.com/docs/pm/workspaces) monorepo:
 | `packages/protocol/` | `@r2os/protocol` | Obsidian and the Worker        |
 | `apps/worker/`       | `@r2os/worker`   | Cloudflare Workers             |
 | `apps/plugin/`       | `@r2os/plugin`   | Obsidian (desktop and mobile)  |
+| `tests/e2e/`         | `@r2os/e2e`      | `bun test` (plugin + Worker)   |
 | `docs/`              |                  | Design, deploy and format docs |
 
 Each package has its code in `src/` and its tests next to it as `*.test.ts`.
@@ -27,6 +28,8 @@ Each package has its code in `src/` and its tests next to it as `*.test.ts`.
 - `apps/worker/tsconfig.json` uses `@cloudflare/workers-types` instead.
 - `tsconfig.test.json`: each package's `tsconfig.test.json` extends it for its
   `*.test.ts` files, which run under `bun test` and so get Bun's types.
+- `tests/e2e/tsconfig.json` extends `tsconfig.test.json` and adds the Workers
+  types, because the end-to-end tests import both apps.
 - `tsconfig.json`: has no files of its own. It references every project above,
   and `bun check` checks each one with its own options.
 

@@ -10,6 +10,7 @@
     { "path": "./apps/worker" },
     { "path": "./apps/worker/tsconfig.test.json" },
     { "path": "./apps/plugin" },
-    { "path": "./apps/plugin/tsconfig.test.json" }
+    { "path": "./apps/plugin/tsconfig.test.json" },
+    { "path": "./tests/e2e" }
   ]
 }

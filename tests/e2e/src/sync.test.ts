@@ -1,0 +1,470 @@
+// End-to-end sync (plan §6.7): real sync engines on simulated devices, each
+// with an in-memory vault and index, against the real Worker (routes,
+// AccountDO, VaultDO) in process. See ../README.md.
+
+import { beforeEach, describe, expect, test } from "bun:test";
+import {
+  ADMIN_SECRET_HEADER,
+  base64UrlToBytes,
+  type Checkpoint,
+  GcResponse,
+  routes,
+} from "@r2os/protocol";
+import { ApiError } from "../../../apps/plugin/src/sync/api.ts";
+import {
+  decodeCommit,
+  encodeCheckpoint,
+  sha256Hex,
+} from "../../../apps/plugin/src/sync/codec.ts";
+import { ManualClock } from "../../../apps/plugin/src/sync/testing/manual-clock.ts";
+import { MemoryVault } from "../../../apps/plugin/src/sync/testing/memory-vault.ts";
+import {
+  AccountApiError,
+  AccountClient,
+  createAccount,
+  createVault,
+  type EnrolledDevice,
+  openVault,
+  type OpenVault,
+  pairDevice,
+} from "./account.ts";
+import { Device } from "./device.ts";
+import { ADMIN_SECRET, BASE_URL, InProcessWorker } from "./worker.ts";
+
+const PASSPHRASE = "correct horse battery staple";
+const VAULT_NAME = "Notes";
+
+/** A text file with a line per number, for merges. */
+const LINES = "one\ntwo\nthree\nfour\nfive\nsix\n";
+
+const enc = (text: string) => new TextEncoder().encode(text);
+
+let worker: InProcessWorker;
+let clock: ManualClock;
+
+beforeEach(() => {
+  worker = new InProcessWorker();
+  clock = new ManualClock();
+});
+
+interface Setup {
+  /** The first device, enrolled with the admin secret; it created the vault. */
+  a: Device;
+  /** The second device, enrolled with a pairing code from `a`. */
+  b: Device;
+  vault: OpenVault;
+}
+
+/** Enrols a device by pairing with `existing` and opens the vault. */
+async function addDevice(
+  existing: EnrolledDevice,
+  options: { files?: MemoryVault } = {},
+): Promise<Device> {
+  const account = await pairDevice(worker, existing, PASSPHRASE);
+  const vault = await openVault(account, VAULT_NAME);
+  return Device.create({ worker, account, vault, clock, ...options });
+}
+
+async function twoDevices(): Promise<Setup> {
+  const first = await createAccount(worker, PASSPHRASE);
+  const vault = await createVault(first, VAULT_NAME);
+  const a = await Device.create({ worker, account: first, vault, clock });
+  const b = await addDevice(first);
+  return { a, b, vault };
+}
+
+/** Every commit on the server, decrypted with the vault's keys. */
+async function commits({ a, vault }: Setup) {
+  const { commits } = await a.api.listCommits(vault.vaultId, 0);
+  return commits.map((c) => decodeCommit(vault.keys, vault.vaultId, c));
+}
+
+/** The requests a device made, as `METHOD path`, optionally filtered. */
+function requestsBy(device: Device, filter: (path: string) => boolean) {
+  return worker.requests
+    .filter((r) => r.token === device.account.deviceToken && filter(r.path))
+    .map((r) => `${r.method} ${r.path} ${r.status}`);
+}
+
+function copyPathOf(event: unknown): string {
+  return (event as { copyPath: string }).copyPath;
+}
+
+/** `name (conflict <device> <yyyy-mm-dd hh.mm>).ext` */
+function conflictCopyPattern(stem: string, deviceId: string, ext: string) {
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `^${escape(stem)} \\(conflict ${escape(deviceId)} \\d{4}-\\d\\d-\\d\\d \\d\\d\\.\\d\\d\\)${escape(ext)}$`,
+  );
+}
+
+describe("setup", () => {
+  test("enrolment, keyring and vault registry give both devices the vault's keys", async () => {
+    const first = await createAccount(worker, PASSPHRASE);
+    const created = await createVault(first, VAULT_NAME);
+    const second = await pairDevice(worker, first, PASSPHRASE);
+    const opened = await openVault(second, VAULT_NAME);
+
+    expect(second.deviceId).not.toBe(first.deviceId);
+    expect(second.mk).toEqual(first.mk);
+    expect(opened.vaultId).toBe(created.vaultId);
+    expect(opened.keys).toEqual(created.keys);
+
+    // A pairing code works once.
+    const code = await first.client.createPairingCode();
+    await new AccountClient(worker).enrollWithPairingCode(code);
+    await expect(
+      new AccountClient(worker).enrollWithPairingCode(code),
+    ).rejects.toMatchObject({ status: 401, code: "invalid_pairing_code" });
+  });
+});
+
+describe("two devices", () => {
+  test("edits on both devices converge, including a push that loses the race", async () => {
+    const s = await twoDevices();
+    const { a, b, vault } = s;
+
+    await a.write("notes/from-a.md", "written on a");
+    await b.write("notes/from-b.md", "written on b");
+    await a.sync();
+    // b pushes without pulling first, so VaultDO rejects its stale baseSeq.
+    await b.settle();
+    await b.engine.flush();
+    await b.settle();
+    expect(requestsBy(b, (p) => p.endsWith("/commits"))).toEqual([
+      `POST ${routes.commits(vault.vaultId)} 409`,
+      `POST ${routes.commits(vault.vaultId)} 201`,
+    ]);
+    await a.sync();
+
+    const both = {
+      "notes/from-a.md": "written on a",
+      "notes/from-b.md": "written on b",
+    };
+    expect(a.vault.snapshot()).toEqual(both);
+    expect(b.vault.snapshot()).toEqual(both);
+
+    // More edits on each side, each to the other's file.
+    await a.write("notes/from-b.md", "a edited b's note");
+    await a.sync();
+    await b.vault.delete("notes/from-a.md");
+    await b.write("notes/new.md", "new on b");
+    await b.sync();
+    await a.sync();
+    const after = {
+      "notes/from-b.md": "a edited b's note",
+      "notes/new.md": "new on b",
+    };
+    expect(a.vault.snapshot()).toEqual(after);
+    expect(b.vault.snapshot()).toEqual(after);
+    expect(a.engine.lastSeq).toBe(await worker.head(vault.vaultId));
+    expect(b.engine.lastSeq).toBe(await worker.head(vault.vaultId));
+    expect(a.engine.pendingPaths).toEqual([]);
+    expect(b.engine.pendingPaths).toEqual([]);
+
+    expect(
+      (await commits(s)).map((c) => [c.deviceId, c.changes.length]),
+    ).toEqual([
+      [a.id, 1],
+      [b.id, 1],
+      [a.id, 1],
+      [b.id, 2],
+    ]);
+
+    // The server holds only ciphertext: no path or content in R2 or commits.
+    const { commits: stored } = await a.api.listCommits(vault.vaultId, 0);
+    const blobs = [
+      ...[...worker.bucket.objects.values()].map((o) => o.bytes),
+      ...stored.map((c) => base64UrlToBytes(c.payload)),
+    ];
+    expect(blobs.length).toBeGreaterThan(stored.length);
+    const text = blobs.map((b) => new TextDecoder().decode(b)).join("\n");
+    for (const secret of ["notes/", "written on", "edited", VAULT_NAME]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  test("a text conflict merges on both devices", async () => {
+    const { a, b } = await twoDevices();
+    await a.write("note.md", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.write("note.md", LINES.replace("one", "ONE (a)"));
+    await a.sync();
+    await b.write("note.md", LINES.replace("five", "FIVE (b)"));
+    await b.sync();
+    await a.sync();
+
+    const merged = LINES.replace("one", "ONE (a)").replace("five", "FIVE (b)");
+    expect(b.conflicts()).toEqual([
+      { type: "conflict", kind: "merged", path: "note.md", deviceId: a.id },
+    ]);
+    expect(a.conflicts()).toEqual([]);
+    expect(b.vault.snapshot()).toEqual({ "note.md": merged });
+    expect(a.vault.snapshot()).toEqual({ "note.md": merged });
+  });
+
+  test("a binary conflict keeps both versions on both devices", async () => {
+    const { a, b } = await twoDevices();
+    const base = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 3]);
+    const fromA = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 0xaa, 2, 3]);
+    const fromB = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 1, 0xbb, 3]);
+    await a.vault.write("img/photo.png", base);
+    await a.sync();
+    await b.sync();
+
+    await a.vault.write("img/photo.png", fromA);
+    await a.sync();
+    await b.vault.write("img/photo.png", fromB);
+    await b.sync();
+    await a.sync();
+
+    const [event] = b.conflicts();
+    expect(event).toMatchObject({
+      kind: "both-modified",
+      path: "img/photo.png",
+      deviceId: a.id,
+    });
+    const copyPath = copyPathOf(event);
+    expect(copyPath).toMatch(conflictCopyPattern("img/photo", a.id, ".png"));
+    for (const device of [a, b]) {
+      expect(await device.vault.list()).toEqual([copyPath, "img/photo.png"]);
+      expect(await device.vault.read("img/photo.png")).toEqual(fromB);
+      expect(await device.vault.read(copyPath)).toEqual(fromA);
+    }
+  });
+
+  test("a rename chain arrives as one rename and an edit", async () => {
+    const s = await twoDevices();
+    const { a, b } = s;
+    await a.write("a.md", "v1");
+    await a.sync();
+    await b.sync();
+
+    await a.vault.rename("a.md", "b.md");
+    await a.vault.rename("b.md", "folder/c.md");
+    await a.write("folder/c.md", "v2");
+    await a.sync();
+    await b.sync();
+    expect(b.vault.snapshot()).toEqual({ "folder/c.md": "v2" });
+
+    // And back the other way, from b.
+    await b.vault.rename("folder/c.md", "d.md");
+    await b.vault.rename("d.md", "e.md");
+    await b.sync();
+    await a.sync();
+    expect(a.vault.snapshot()).toEqual({ "e.md": "v2" });
+
+    expect(
+      (await commits(s)).map((c) =>
+        c.changes.map((ch) =>
+          ch.op === "rename"
+            ? `rename ${ch.from} → ${ch.to}`
+            : `${ch.op} ${ch.path}`,
+        ),
+      ),
+    ).toEqual([
+      ["put a.md"],
+      ["rename a.md → folder/c.md", "put folder/c.md"],
+      ["rename folder/c.md → e.md"],
+    ]);
+  });
+
+  test("a rename chain on one device carries the other device's edit along", async () => {
+    const { a, b } = await twoDevices();
+    await a.write("draft.md", LINES);
+    await a.sync();
+    await b.sync();
+
+    await a.vault.rename("draft.md", "wip.md");
+    await a.vault.rename("wip.md", "done/final.md");
+    await a.sync();
+    await b.write("draft.md", LINES.replace("three", "THREE (b)"));
+    await b.sync();
+    await a.sync();
+
+    const expected = { "done/final.md": LINES.replace("three", "THREE (b)") };
+    expect(b.vault.snapshot()).toEqual(expected);
+    expect(a.vault.snapshot()).toEqual(expected);
+    expect(a.conflicts()).toEqual([]);
+    expect(b.conflicts()).toEqual([]);
+  });
+
+  test("a deleted file against a modified one: the modify wins either way", async () => {
+    const { a, b } = await twoDevices();
+    await a.write("deleted-on-a.md", "base 1");
+    await a.write("deleted-on-b.md", "base 2");
+    await a.sync();
+    await b.sync();
+
+    await a.vault.delete("deleted-on-a.md");
+    await a.write("deleted-on-b.md", "a edited this");
+    await a.sync();
+    await b.write("deleted-on-a.md", "b edited this");
+    await b.vault.delete("deleted-on-b.md");
+    await b.sync();
+    await a.sync();
+
+    expect(b.conflicts()).toEqual([
+      expect.objectContaining({
+        kind: "delete-vs-modify",
+        path: "deleted-on-a.md",
+        kept: "local",
+      }),
+      expect.objectContaining({
+        kind: "delete-vs-modify",
+        path: "deleted-on-b.md",
+        kept: "remote",
+      }),
+    ]);
+    const expected = {
+      "deleted-on-a.md": "b edited this",
+      "deleted-on-b.md": "a edited this",
+    };
+    expect(b.vault.snapshot()).toEqual(expected);
+    expect(a.vault.snapshot()).toEqual(expected);
+  });
+});
+
+describe("a fresh device", () => {
+  test("starts from the latest checkpoint after GC pruned the log before it", async () => {
+    const s = await twoDevices();
+    const { a, vault } = s;
+    for (let i = 0; i < 4; i++) {
+      await a.write(`n${i}.md`, `note ${i}`);
+      await a.sync();
+    }
+    await a.vault.delete("n0.md");
+    await a.vault.rename("n1.md", "renamed.md");
+    await a.sync();
+
+    // Engine checkpoint writing comes with card #11; until then, build the
+    // checkpoint from a's index and upload it through the API.
+    const seq = await worker.head(vault.vaultId);
+    const files: Checkpoint["files"] = {};
+    for (const path of await a.vault.list()) {
+      const r = a.engine.record(path)!;
+      files[path] = {
+        chunks: r.syncedChunks,
+        size: r.syncedSize,
+        sha256: r.syncedSha256!,
+        mtime: r.syncedMtime,
+      };
+    }
+    await a.api.putCheckpoint(
+      vault.vaultId,
+      seq,
+      encodeCheckpoint(vault.keys, vault.vaultId, { v: 1, seq, files }),
+    );
+
+    // Prune every commit before the checkpoint, so only it can rebuild them.
+    const gc = await worker.fetch(
+      new Request(BASE_URL + routes.gc(vault.vaultId), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${a.account.deviceToken}`,
+          [ADMIN_SECRET_HEADER]: ADMIN_SECRET,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ pruneBefore: seq }),
+      }),
+    );
+    expect(gc.status).toBe(200);
+    expect(GcResponse.parse(await gc.json()).prunedCommits).toBe(seq - 1);
+
+    await a.write("after.md", "after the checkpoint");
+    await a.write("n2.md", "edited after the checkpoint");
+    await a.sync();
+
+    // The new device already has one file, with other content.
+    const files2 = new MemoryVault(clock);
+    await files2.writeText("n3.md", "local version");
+    const c = await addDevice(a.account, { files: files2 });
+    await c.sync({ scan: true });
+
+    expect(
+      requestsBy(
+        c,
+        (p) => p.includes("/checkpoints") || p.includes("/commits"),
+      ),
+    ).toEqual([
+      `GET ${routes.latestCheckpoint(vault.vaultId)} 200`,
+      `GET ${routes.checkpoint(vault.vaultId, seq)} 200`,
+      `GET ${routes.commits(vault.vaultId)}?after=${seq} 200`,
+      `POST ${routes.commits(vault.vaultId)} 201`,
+    ]);
+    const copyPath = copyPathOf(c.conflicts()[0]);
+    expect(copyPath).toMatch(conflictCopyPattern("n3", "remote", ".md"));
+    const expected = {
+      "after.md": "after the checkpoint",
+      "n2.md": "edited after the checkpoint",
+      "n3.md": "local version",
+      [copyPath]: "note 3",
+      "renamed.md": "note 1",
+    };
+    expect(c.vault.snapshot()).toEqual(expected);
+
+    // The fresh device's index is good enough to keep syncing with.
+    await c.write("renamed.md", "edited on c");
+    await c.sync();
+    await a.sync();
+    await s.b.sync();
+    const final = { ...expected, "renamed.md": "edited on c" };
+    expect(a.vault.snapshot()).toEqual(final);
+    expect(s.b.vault.snapshot()).toEqual(final);
+    expect(c.engine.record("renamed.md")?.syncedSha256).toBe(
+      sha256Hex(enc("edited on c")),
+    );
+  });
+});
+
+describe("a revoked device", () => {
+  test("is rejected by every route, and keeps its unsynced changes", async () => {
+    const { a, b, vault } = await twoDevices();
+    await a.write("shared.md", "shared");
+    await a.sync();
+    await b.sync();
+    const unusedCode = await b.account.client.createPairingCode();
+
+    await a.account.client.deleteDevice(b.id);
+
+    await b.write("offline.md", "written after revocation");
+    const pushed = b.sync();
+    await expect(pushed).rejects.toBeInstanceOf(ApiError);
+    await expect(pushed).rejects.toMatchObject({
+      status: 401,
+      code: "invalid_token",
+    });
+
+    expect(b.engine.pendingPaths).toEqual(["offline.md"]);
+    expect(b.vault.snapshot()).toEqual({
+      "offline.md": "written after revocation",
+      "shared.md": "shared",
+    });
+
+    const rejected = { status: 401, code: "invalid_token" };
+    await expect(b.account.client.getKeyring()).rejects.toMatchObject(rejected);
+    await expect(b.account.client.listVaults()).rejects.toMatchObject(rejected);
+    await expect(b.account.client.createPairingCode()).rejects.toMatchObject(
+      rejected,
+    );
+    await expect(
+      b.api.getChunk(vault.vaultId, "a".repeat(52)),
+    ).rejects.toMatchObject(rejected);
+    // Its wrap is gone, and so are the pairing codes it minted.
+    await expect(a.account.client.getDevice(b.id)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(
+      new AccountClient(worker).enrollWithPairingCode(unusedCode),
+    ).rejects.toBeInstanceOf(AccountApiError);
+
+    // The other device carries on.
+    const head = await worker.head(vault.vaultId);
+    await a.write("shared.md", "still syncing");
+    await a.sync();
+    expect(await worker.head(vault.vaultId)).toBe(head + 1);
+    expect(a.vault.snapshot()).toEqual({ "shared.md": "still syncing" });
+  });
+});
