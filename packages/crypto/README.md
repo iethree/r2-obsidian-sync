@@ -22,6 +22,7 @@ u32 byte length followed by the UTF-8 bytes. Account-scoped objects (the
 | VK                             | HKDF(MK, `r2os/v1/kek/vault-key`)         | `vault-key` / vaultId                |
 | Chunk                          | k_content                                 | `chunk` / chunk ID                   |
 | Commit, checkpoint, vault name | k_meta                                    | `commit`, `checkpoint`, `vault-name` |
+| Device registry                | HKDF(MK, `r2os/v1/device-registry`)       | `device-registry` / `""`             |
 
 HKDF is HKDF-SHA256 with an empty salt and a 32-byte output. The vault
 subkeys are `HKDF(VK, "r2os/v1/vault/k_content" | "…/k_meta" | "…/k_id")`.
@@ -38,6 +39,11 @@ in 14 groups of 4 characters.
 **Vault key commitment:** `HKDF(VK, "r2os/v1/vk-commit")`. It is public and
 does not change when MK is rotated, so a device can check that a VK it got
 through a device wrap (which the server could forge) is the one it had.
+
+**Management key:** `HKDF(MK, "r2os/v1/management")`. The Worker stores it
+and checks `managementMac(key, message)`, HMAC-SHA256 over the request text
+that `managementProofMessage` in the protocol builds, before keyring writes,
+rotation and device writes. It changes when MK is rotated.
 
 **Pairing** (`src/pairing.ts`): the code is the server's 10 Crockford base32
 characters plus 10 secret ones, shown as `XXXXX-XXXXX-XXXXX-XXXXX` and read

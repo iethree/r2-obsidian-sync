@@ -1,5 +1,6 @@
 // Request and response bodies of the v1 API (§5.1). Every route needs
-// `Authorization: Bearer <deviceToken>` except `POST /v1/enroll`. Chunk and
+// `Authorization: Bearer <deviceToken>` except `POST /v1/enroll`. The
+// sensitive account routes also need a management proof (see below). Chunk and
 // checkpoint bodies are raw encrypted envelopes (`application/octet-stream`),
 // so they have no schema here; everything else is JSON.
 
@@ -31,6 +32,70 @@ export const ErrorResponse = z.object({
   }),
 });
 export type ErrorResponse = z.infer<typeof ErrorResponse>;
+
+// --- Management proofs ------------------------------------------------------
+
+/**
+ * `PUT /v1/keyring`, `POST /v1/keyring/rotate`, `PUT /v1/devices/:id` and
+ * `DELETE /v1/devices/:id` need the `MANAGEMENT_PROOF_HEADER` header
+ * as well as the device token, so a token stolen from a device's settings
+ * cannot change keys or devices. Its value is `<timestamp>.<nonce>.<mac>`:
+ * the client's time in ms, 16 random bytes as base64url, and the base64url
+ * HMAC-SHA256 of {@link managementProofMessage} under the management key,
+ * HKDF(MK, "r2os/v1/management"). The server stores that key (it reveals
+ * nothing about MK), refuses a timestamp more than
+ * `MANAGEMENT_PROOF_MAX_SKEW_MS` away from its clock, and accepts each nonce
+ * once.
+ *
+ * Errors: 401 `management_proof_required` (no header: an old client),
+ * `invalid_management_proof`, `management_proof_expired` (clock skew) or
+ * `management_proof_replayed`; 403 `management_not_set_up` if the account
+ * has no management key yet (see {@link PutKeyringRequest}).
+ */
+export interface ManagementProofFields {
+  method: string;
+  /** The URL path, without the query. */
+  path: string;
+  /** SHA-256 of the exact body bytes as lower-case hex; of "" if none. */
+  bodySha256: string;
+  timestamp: number;
+  nonce: string;
+}
+
+/** The text a management proof's HMAC covers, one field per line. */
+export function managementProofMessage(f: ManagementProofFields): string {
+  return [
+    "r2os/v1/management-request",
+    f.method.toUpperCase(),
+    f.path,
+    f.bodySha256,
+    String(f.timestamp),
+    f.nonce,
+  ].join("\n");
+}
+
+export interface ManagementProof {
+  timestamp: number;
+  nonce: string;
+  mac: string;
+}
+
+/** The header value for a proof. */
+export function formatManagementProof(p: ManagementProof): string {
+  return `${p.timestamp}.${p.nonce}.${p.mac}`;
+}
+
+/** Parses a header value; `null` if it is malformed. */
+export function parseManagementProof(
+  header: string | null | undefined,
+): ManagementProof | null {
+  const m =
+    /^(0|[1-9][0-9]{0,15})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/.exec(
+      header?.trim() ?? "",
+    );
+  if (!m) return null;
+  return { timestamp: Number(m[1]), nonce: m[2]!, mac: m[3]! };
+}
 
 // --- POST /v1/enroll --------------------------------------------------------
 
@@ -83,16 +148,30 @@ export type CreatePairingCodeResponse = z.infer<
  */
 export const KeyringVersion = z.int().nonnegative();
 
+/**
+ * `managementKeySet` says whether the account has a management key, which
+ * management proofs need. Servers from before management proofs omit it.
+ */
 export const GetKeyringResponse = z.object({
   version: KeyringVersion,
   keyring: Keyring.nullable(),
+  managementKeySet: z.boolean().optional(),
 });
 export type GetKeyringResponse = z.infer<typeof GetKeyringResponse>;
 
-/** Succeeds only if the stored version equals `expectedVersion`. */
+/**
+ * Succeeds only if the stored version equals `expectedVersion`. Needs a
+ * management proof, except while the account has no management key: then
+ * the request must carry `managementKey` (HKDF(MK, "r2os/v1/management")),
+ * which the server stores. That is how a new account, and an account made
+ * before management proofs, gets its key. Otherwise `managementKey` is
+ * ignored. A keyring that has a `deviceRegistry` cannot be replaced by one
+ * without (400 `registry_required`).
+ */
 export const PutKeyringRequest = z.object({
   expectedVersion: KeyringVersion,
   keyring: Keyring,
+  managementKey: NonEmptyBytes.optional(),
 });
 export type PutKeyringRequest = z.infer<typeof PutKeyringRequest>;
 
@@ -113,10 +192,17 @@ export type KeyringConflictResponse = z.infer<typeof KeyringConflictResponse>;
  * registry. Otherwise nothing changes and the response is 409 with error code
  * `version_mismatch`, `devices_mismatch` or `vaults_mismatch`: re-read and
  * try again. 200 with the new keyring version.
+ *
+ * It needs a management proof under the current management key, and
+ * replaces that key with `managementKey`, derived from the new MK, in the
+ * same transaction. The server's device check cannot stop a compromised
+ * server from listing a device of its own, so clients wrap the new MK only to
+ * the keys in the device registry (see `DeviceRegistry`).
  */
 export const RotateKeyringRequest = z.object({
   expectedVersion: KeyringVersion,
   keyring: Keyring,
+  managementKey: NonEmptyBytes,
   devices: z.array(DeviceWrap),
   vaults: z.array(z.object({ vaultId: VaultId, wrappedVK: NonEmptyBytes })),
 });
@@ -155,11 +241,15 @@ export type ListDevicesResponse = z.infer<typeof ListDevicesResponse>;
 export const GetDeviceResponse = DeviceWrap;
 export type GetDeviceResponse = DeviceWrap;
 
-/** PUT body. Its `deviceId` must equal `:id`. 204 on success. */
+/**
+ * PUT body. Its `deviceId` must equal `:id`. 204 on success. Needs a
+ * management proof, for a device's own wrap too.
+ */
 export const PutDeviceRequest = DeviceWrap;
 export type PutDeviceRequest = DeviceWrap;
 
-// DELETE has no body and returns 204. It revokes the device's token too.
+// DELETE has no body and returns 204. It revokes the device's token too, and
+// needs a management proof.
 
 // --- GET/POST /v1/vaults ----------------------------------------------------
 

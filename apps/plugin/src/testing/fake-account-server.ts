@@ -3,13 +3,24 @@
 // devices and the vault registry. Requests are validated with the protocol
 // schemas and the rules follow AccountService (apps/worker/src/account.ts).
 // The Worker's own tests cover the real thing; this serves the plugin's
-// account and device logic.
+// account and device logic. Management proofs are checked as the Worker
+// checks them (key, method, path, body hash, nonce), so a test can play a
+// thief with only a device token. Tests play a compromised server by
+// editing the fields directly.
 
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { managementMac } from "@privatesync/crypto";
 import {
+  base64UrlToBytes,
+  bytesToBase64Url,
   type DeviceInfo,
   type DeviceWrap,
   EnrollRequest,
   type Keyring,
+  MANAGEMENT_PROOF_HEADER,
+  managementProofMessage,
+  parseManagementProof,
   PutDeviceRequest,
   PutKeyringRequest,
   RotateKeyringRequest,
@@ -43,6 +54,12 @@ export class FakeAccountServer {
     keyring: null,
   };
   vaults: VaultRecord[] = [];
+  /** The management key, base64url; `null` until the first keyring write. */
+  managementKey: string | null = null;
+  /** Nonces of accepted management proofs. */
+  nonces = new Set<string>();
+  /** False plays a Worker from before management proofs. */
+  supportsManagement = true;
   requests: HttpRequest[] = [];
   /** Runs before a rotation is checked, to change state under it. */
   beforeRotate: (() => void) | undefined;
@@ -114,14 +131,41 @@ export class FakeAccountServer {
       });
     }
     if (path === routes.keyring() && req.method === "GET") {
-      return reply(200, this.keyring);
+      if (!this.supportsManagement) return reply(200, this.keyring);
+      return reply(200, {
+        ...this.keyring,
+        managementKeySet: this.managementKey !== null,
+      });
+    }
+    const sensitive =
+      this.supportsManagement &&
+      ((path === routes.keyring() && req.method === "PUT") ||
+        (path === routes.rotateKeyring() && req.method === "POST") ||
+        (/^\/v1\/devices\/[^/]+$/.test(path) &&
+          (req.method === "PUT" || req.method === "DELETE")));
+    if (sensitive) {
+      const header = req.headers[MANAGEMENT_PROOF_HEADER];
+      if (!header) return error(403, "management_proof_required");
+      // A first keyring write sets the key, and its proof uses it.
+      const key =
+        this.managementKey ??
+        (path === routes.keyring() ? (body?.managementKey ?? null) : null);
+      if (!key) return error(403, "management_not_set_up");
+      const denied = this.checkProof(key, req, path, header);
+      if (denied) return error(403, denied);
     }
     if (path === routes.keyring() && req.method === "PUT") {
       const r = PutKeyringRequest.parse(body);
       if (r.expectedVersion !== this.keyring.version) {
         return reply(409, { version: this.keyring.version });
       }
+      if (this.keyring.keyring?.deviceRegistry && !r.keyring.deviceRegistry) {
+        return error(400, "registry_required");
+      }
       this.keyring = { version: this.keyring.version + 1, keyring: r.keyring };
+      if (this.supportsManagement) {
+        this.managementKey ??= r.managementKey ?? null;
+      }
       return reply(200, { version: this.keyring.version });
     }
     if (path === routes.rotateKeyring() && req.method === "POST") {
@@ -201,12 +245,36 @@ export class FakeAccountServer {
       return error(409, "vaults_mismatch");
     }
     this.keyring = { version: this.keyring.version + 1, keyring: r.keyring };
+    if (this.supportsManagement) this.managementKey = r.managementKey;
     for (const w of r.devices) this.devices.get(w.deviceId)!.wrap = w;
     this.vaults = this.vaults.map((v) => ({
       ...v,
       wrappedVK: r.vaults.find((n) => n.vaultId === v.vaultId)!.wrappedVK,
     }));
     return reply(200, { version: this.keyring.version });
+  }
+
+  private checkProof(
+    key: string,
+    req: HttpRequest,
+    path: string,
+    header: string,
+  ): string | null {
+    const proof = parseManagementProof(header);
+    if (!proof) return "invalid_management_proof";
+    const body = typeof req.body === "string" ? req.body : "";
+    const message = managementProofMessage({
+      method: req.method,
+      path,
+      bodySha256: bytesToHex(sha256(encoder.encode(body))),
+      timestamp: proof.timestamp,
+      nonce: proof.nonce,
+    });
+    const mac = bytesToBase64Url(managementMac(base64UrlToBytes(key), message));
+    if (mac !== proof.mac) return "invalid_management_proof";
+    if (this.nonces.has(proof.nonce)) return "management_proof_replayed";
+    this.nonces.add(proof.nonce);
+    return null;
   }
 }
 

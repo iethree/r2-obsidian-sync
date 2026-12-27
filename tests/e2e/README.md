@@ -79,3 +79,11 @@ are imported by relative path, because neither app's package exports them.
   recovery key and the revoked device's MK open nothing, the vault key and its
   commitment are unchanged, nothing in R2 or the commit log was rewritten, and
   syncing carries on.
+- A compromised Worker or a stolen device token: a bare token (an old
+  plugin, or a thief with `data.json`) gets 403 `management_proof_required`
+  on keyring, device and revocation writes, a guessed key gets
+  `invalid_management_proof`, and a replayed genuine proof gets
+  `management_proof_replayed`. A Worker that lists an extra wrapped device
+  during a rotation, or serves a registry older than the device has seen,
+  is refused before any rotation request is sent. The honest rotation then
+  reaches exactly the authorised devices and syncing carries on.

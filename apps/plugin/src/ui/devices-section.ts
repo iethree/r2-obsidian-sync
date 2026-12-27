@@ -1,12 +1,16 @@
 // Settings > Devices (plan §6.5): the enrolled devices, pairing a new one,
-// revoking one, and rotating the master key.
+// revoking one, and rotating the master key. While unlocked it also compares
+// the server's devices with the device registry and flags any device with a
+// wrap that the registry does not authorise.
 
 import { Setting } from "obsidian";
 import type { DeviceInfo } from "@privatesync/protocol";
+import type { RegistryStatus } from "../registry.ts";
 import type PrivateSyncPlugin from "../main.ts";
 import type { SettingsSection } from "../settings-tab.ts";
 import { isEnrolled } from "../settings.ts";
 import { describeProblem } from "../status.ts";
+import { ConfirmDevicesModal } from "./confirm-devices-modal.ts";
 import { ConfirmModal } from "./confirm-modal.ts";
 import { PairingModal } from "./pairing-modal.ts";
 import { RotateModal } from "./rotate-modal.ts";
@@ -29,6 +33,61 @@ export function describeDevice(d: DeviceInfo): string {
       ? "Waiting for pairing to finish."
       : "Unlocks with the passphrase.";
   return `${added} ${via}. ${unlock}`;
+}
+
+/**
+ * Shows what the registry check found above the device list, and returns
+ * the devices to flag as untrusted.
+ */
+function registryNotes(
+  el: HTMLElement,
+  status: RegistryStatus | null | { kind: "error"; error: unknown },
+  refresh: () => void,
+  plugin: PrivateSyncPlugin,
+): Set<string> {
+  if (!status) {
+    new Setting(el).setDesc(
+      "Unlock sync on this device to check these devices against your list of authorised devices.",
+    );
+    return new Set();
+  }
+  switch (status.kind) {
+    case "error":
+      el.createDiv({
+        cls: "privatesync-error",
+        text: describeProblem(status.error).message,
+      });
+      return new Set();
+    case "outdated":
+      el.createDiv({
+        cls: "privatesync-error",
+        text: "Your PrivateSync server is out of date, so devices cannot be checked, paired, revoked or rotated. Deploy the current Worker.",
+      });
+      return new Set();
+    case "missing":
+      new Setting(el)
+        .setName("Confirm your devices")
+        .setDesc(
+          "This account has no list of authorised devices yet. Confirm which devices are yours before pairing, revoking or rotating.",
+        )
+        .addButton((b) =>
+          b
+            .setButtonText("Confirm devices")
+            .setCta()
+            .onClick(() =>
+              new ConfirmDevicesModal(
+                plugin.app,
+                plugin,
+                status.devices,
+                refresh,
+              ).open(),
+            ),
+        )
+        .settingEl.addClass("privatesync-warning");
+      return new Set();
+    case "ok":
+      return new Set(status.untrusted);
+  }
 }
 
 export function devicesSection(plugin: PrivateSyncPlugin): SettingsSection {
@@ -91,11 +150,16 @@ export function devicesSection(plugin: PrivateSyncPlugin): SettingsSection {
         text: "Loading devices…",
         cls: "setting-item-description",
       });
-      void plugin
-        .accountClient()
-        .listDevices()
-        .then((devices) => {
+      void Promise.all([
+        plugin.accountClient().listDevices(),
+        // The registry check needs MK; a failure is shown, not fatal.
+        plugin
+          .deviceRegistryStatus()
+          .catch((e: unknown) => ({ kind: "error", error: e }) as const),
+      ])
+        .then(([devices, status]) => {
           list.empty();
+          const untrusted = registryNotes(list, status, refresh, plugin);
           for (const d of devices) {
             const me = d.deviceId === plugin.settings.deviceId;
             const s = new Setting(list)
@@ -105,16 +169,27 @@ export function devicesSection(plugin: PrivateSyncPlugin): SettingsSection {
                   : shortId(d.deviceId),
               )
               .setDesc(describeDevice(d));
+            if (untrusted.has(d.deviceId)) {
+              s.descEl.createDiv({
+                cls: "privatesync-error",
+                text: "None of your devices authorised this device's key. The server may be compromised: revoke it unless you know why.",
+              });
+              s.settingEl.addClass("privatesync-warning");
+            }
             if (me) continue;
             s.addButton((b) =>
               b
                 .setButtonText("Revoke")
                 .setWarning()
+                .setDisabled(!plugin.unlocked)
+                .setTooltip(
+                  plugin.unlocked ? "" : "Unlock sync on this device first.",
+                )
                 .onClick(() =>
                   new ConfirmModal(plugin.app, {
                     title: `Revoke device ${shortId(d.deviceId)}?`,
                     message:
-                      "It loses access at once: its token and its key are deleted from the server. Next you rotate the master key, which needs your passphrase.",
+                      "It loses access at once: it is removed from your list of devices, and its token and its key are deleted from the server. Next you rotate the master key, which needs your passphrase.",
                     confirm: "Revoke",
                     onConfirm: () =>
                       void plugin

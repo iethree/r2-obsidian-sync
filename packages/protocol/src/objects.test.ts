@@ -17,6 +17,7 @@ import {
   commitChunks,
   DeviceWrap,
   FileVersion,
+  DeviceRegistry,
   Keyring,
   VaultRecord,
 } from "./objects.ts";
@@ -80,9 +81,11 @@ describe("primitives", () => {
 });
 
 describe("Keyring", () => {
-  test("accepts a keyring, with or without a recovery wrap", () => {
+  test("accepts a keyring, with or without a recovery wrap and a registry", () => {
     accepts(Keyring, keyring);
     accepts(Keyring, { ...keyring, recoveryWrappedMK: bytes });
+    accepts(Keyring, { ...keyring, deviceRegistry: bytes });
+    rejects(Keyring, { ...keyring, deviceRegistry: "" });
   });
 
   test("rejects other versions, KDFs and bad parameters", () => {
@@ -115,6 +118,26 @@ describe("DeviceWrap", () => {
     rejects(DeviceWrap, { ...wrap, kemCiphertext: undefined });
     rejects(DeviceWrap, { ...wrap, deviceId: "x" });
     rejects(DeviceWrap, { ...wrap, xwingPublicKey: 42 });
+  });
+});
+
+describe("DeviceRegistry", () => {
+  const entry = { deviceId, xwingPublicKey: bytes, addedAt: 1 };
+
+  test("accepts a registry", () => {
+    accepts(DeviceRegistry, { v: 1, version: 1, devices: [] });
+    accepts(DeviceRegistry, { v: 1, version: 7, devices: [entry] });
+  });
+
+  test("rejects bad versions, entries and duplicate devices", () => {
+    rejects(DeviceRegistry, { v: 1, version: 0, devices: [] });
+    rejects(DeviceRegistry, { v: 2, version: 1, devices: [] });
+    rejects(DeviceRegistry, {
+      v: 1,
+      version: 1,
+      devices: [{ ...entry, xwingPublicKey: "" }],
+    });
+    rejects(DeviceRegistry, { v: 1, version: 1, devices: [entry, entry] });
   });
 });
 

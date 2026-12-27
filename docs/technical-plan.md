@@ -45,11 +45,12 @@ Cost: one small Worker deployment. That fits easily within a personal Workers pl
 
 ## 2. Threat model
 
-**Protects against:** compromise of Cloudflare, R2 or the Worker; network attackers; and "harvest now, decrypt later" by a future quantum adversary. Content and file names stay confidential and tamper-evident.
+**Protects against:** compromise of Cloudflare, R2 or the Worker; network attackers; and "harvest now, decrypt later" by a future quantum adversary. Content and file names stay confidential and tamper-evident. A compromised Worker cannot get MK wrapped to a key of its own: devices wrap MK only to keys in the device registry (§3.2), which only an MK holder can change, and refuse a device list that has more. A stolen device token (from a device's `data.json`) cannot change keys, wraps or devices: those writes also need a management proof made from MK.
 
 **Does not protect against:**
 - A compromised unlocked device.
-- Denial of service, or the server deleting or holding back data. Clients do detect rollback of the commit sequence.
+- Denial of service, or the server deleting or holding back data. Clients do detect rollback of the commit sequence, and of the device registry to a version older than one they have seen. A device that has never seen a newer registry cannot tell.
+- Trust on first use when an account made before the device registry is upgraded: the first device to unlock after the update asks the user to confirm the devices the server lists, and the first keyring write sets the management key. A server already compromised at that moment, or a stolen token used before it, could get in first.
 - Metadata: the server sees object counts, rough sizes, edit timing and which device made a commit. Optional size padding (§3.5) reduces what sizes reveal.
 
 **Single user:** one account, several devices, no sharing between users.
@@ -68,6 +69,8 @@ Every primitive is pure TypeScript or WebCrypto, so the same code runs in Electr
 passphrase ──Argon2id(salt, m=64MiB,t=3,p=1)──► KEK_pw ─┐
                                                         ├─ wraps ─► MK (master key, 32B random)
 device X-Wing keypair ──encaps(MK)──────────────────────┘                │
+                                                                          ├─ HKDF ─► k_registry (seals the device registry)
+                                                                          ├─ HKDF ─► k_mgmt     (management proofs; the Worker stores it)
                                                                           ├─ wraps ─► VK_vault (32B random, one per vault)
                                                                           │              │
                                                                           │   HKDF-SHA256(VK, info)
@@ -75,9 +78,11 @@ device X-Wing keypair ──encaps(MK)──────────────
                                                                           │     ├─ k_meta     (commits, checkpoints, vault name)
                                                                           │     └─ k_id       (HMAC key for chunk IDs)
 ```
-- **Keyring** (stored in AccountDO): `{v:1, kdf:{alg,m,t,p,salt}, wrappedMK}`. The KDF parameters travel with the keyring, so they can be retuned for mobile without breaking existing data.
+- **Keyring** (stored in AccountDO): `{v:1, kdf:{alg,m,t,p,salt}, wrappedMK, recoveryWrappedMK?, deviceRegistry?}`. The KDF parameters travel with the keyring, so they can be retuned for mobile without breaking existing data.
 - **Device wraps**: `{deviceId, xwingPublicKey, kemCiphertext, wrappedMK}`. A device keeps its X-Wing secret seed locally. Use Obsidian's secret storage API if the installed version has one; otherwise ask for the passphrase each time the app starts (a setting).
-- **Revoking a device:** delete its wrap and token, then rotate MK. Only the vault keys get rewrapped; no data is re-encrypted.
+- **Device registry**: `{v:1, version, devices:[{deviceId, xwingPublicKey, addedAt}]}`, sealed under `HKDF(MK, "r2os/v1/device-registry")` and stored in the keyring as `deviceRegistry`. It lists the keys the account's own devices authorised to hold a wrap of MK. Pairing adds the new device (after its key proof checks out), revoking removes it, a device that makes a new key replaces its entry, and rotation re-seals it under the new MK. Every wrap of MK to another device's key goes to a key in the registry, never to one only the Worker lists. A rotation refuses, sending nothing, if the Worker lists a wrapped device the registry does not authorise. `version` only goes up (across rotations too); each device keeps the highest it has seen in `data.json` and refuses a lower one, or a missing registry once it has seen one. Accounts made before the registry get one on the first unlock after the update, from the devices the user confirms (trust on first use).
+- **Management key**: `HKDF(MK, "r2os/v1/management")`. The Worker stores it (it reveals nothing about MK) and accepts `PUT /v1/keyring`, `POST /v1/keyring/rotate`, `PUT /v1/devices/:id` and `DELETE /v1/devices/:id` only with an `X-R2OS-Management: <ms>.<nonce>.<hmac>` header: HMAC-SHA256 under the key over the method, path, body hash, time and nonce. It allows ±5 minutes of clock skew and accepts each nonce once. The first keyring write sets the key; rotation replaces it with the new MK's in the same transaction. An MK-derived key rather than `ADMIN_SECRET` because the device already holds MK while unlocked, so pairing, revoking and rotating need nothing more from the user, and pairing keeps the admin secret off other devices.
+- **Revoking a device:** remove it from the registry, delete its wrap and token, then rotate MK. Only the vault keys get rewrapped; no data is re-encrypted.
 - **Losing the passphrase:** paired devices can still unlock. Losing every device and the passphrase loses the data. Setup shows this warning and offers a printable recovery key: a random 256-bit key that wraps MK as one more keyring entry.
 
 ### 3.3 Objects
@@ -139,12 +144,14 @@ Commits older than the oldest checkpoint kept can then be pruned.
 
 Built with Wrangler, a plain-fetch router, the R2 binding `BUCKET`, the Durable Objects `AccountDO` and `VaultDO` (SQLite-backed), and the secret `ADMIN_SECRET`. Wrangler is used for dev and deploy only. Tests use `bun test` (see 5.2).
 
-### 5.1 API (v1; every route needs `Authorization: Bearer <deviceToken>` except enrolment)
+### 5.1 API (v1; every route needs `Authorization: Bearer <deviceToken>` except enrolment; keyring writes, rotation and device writes also need a management proof, §3.2)
 | Route | Purpose |
 |---|---|
 | `POST /v1/enroll` | Exchanges `ADMIN_SECRET` (first device) or a one-time pairing code (later devices) for a device token. The token is stored hashed |
-| `GET/PUT /v1/keyring` | Opaque keyring. The PUT is conditional on a version number |
-| `GET/PUT/DELETE /v1/devices/:id` | Device wrap (`DELETE` revokes it) |
+| `GET/PUT /v1/keyring` | Opaque keyring, with the sealed device registry. The PUT is conditional on a version number and needs a management proof |
+| `POST /v1/keyring/rotate` | Replaces the keyring, the management key, every device wrap and every vault's `wrappedVK` at once. Needs a management proof |
+| `GET /v1/devices` | Every enrolled device |
+| `GET/PUT/DELETE /v1/devices/:id` | Device wrap (`DELETE` revokes it). `PUT` and `DELETE` need a management proof |
 | `GET/POST /v1/vaults` | Vault registry: `{vaultId, encName, wrappedVK}` |
 | `POST /v1/vaults/:v/chunks/missing` | Takes a list of IDs and returns those not yet stored (deduplication before upload) |
 | `PUT/GET /v1/vaults/:v/chunks/:id` | Idempotent and write-once (R2 `onlyIf` / `If-None-Match: *`) |

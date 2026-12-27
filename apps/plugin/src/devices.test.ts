@@ -33,6 +33,7 @@ import {
   prepareRotation,
   receivePairedKey,
   registerDeviceKey,
+  revokeDevice,
   StaleMasterKeyError,
   UnverifiedUnlockError,
   unlockWithDeviceKey,
@@ -44,6 +45,14 @@ import {
   decodeKeyring,
   encodeDeviceWrap,
 } from "./keyring.ts";
+import {
+  MemoryRegistryTracker,
+  openRegistry,
+  RegistryMissingError,
+  RegistryRollbackError,
+  sealRegistry,
+  UntrustedDevicesError,
+} from "./registry.ts";
 import { ApiError } from "./sync/api.ts";
 import {
   FAKE_ADMIN_SECRET,
@@ -65,6 +74,8 @@ interface TestDevice {
   client: AccountClient;
   seed: Uint8Array;
   mk: Uint8Array;
+  /** The highest registry version this device has seen (its data.json). */
+  tracker: MemoryRegistryTracker;
 }
 
 /** The first device: admin enrolment, a new account and a device key. */
@@ -79,8 +90,9 @@ async function firstDevice(): Promise<TestDevice & { recoveryKey: string }> {
     deviceToken,
   );
   const { mk, recoveryKey } = await createAccount(client, PASSPHRASE, cheap());
-  const seed = await registerDeviceKey(client, deviceId, mk);
-  return { deviceId, client, seed, mk, recoveryKey };
+  const tracker = new MemoryRegistryTracker();
+  const seed = await registerDeviceKey(client, deviceId, mk, null, tracker);
+  return { deviceId, client, seed, mk, recoveryKey, tracker };
 }
 
 /** Pairs a new device with `existing`, the way both modals do. */
@@ -102,6 +114,7 @@ async function pair(existing: TestDevice): Promise<TestDevice> {
     offer,
     existing.deviceId,
     existing.mk,
+    existing.tracker,
   );
   expect(paired).toEqual({
     deviceId: enrolment.deviceId,
@@ -113,6 +126,7 @@ async function pair(existing: TestDevice): Promise<TestDevice> {
     client,
     seed: enrolment.seed,
     mk: mk!,
+    tracker: new MemoryRegistryTracker(),
   };
 }
 
@@ -126,7 +140,13 @@ describe("device key", () => {
 
   test("re-registering keeps the seed it is given", async () => {
     const a = await firstDevice();
-    const again = await registerDeviceKey(a.client, a.deviceId, a.mk, a.seed);
+    const again = await registerDeviceKey(
+      a.client,
+      a.deviceId,
+      a.mk,
+      a.seed,
+      a.tracker,
+    );
     expect(again).toEqual(a.seed);
     expect(await unlockWithDeviceKey(a.client, a.deviceId, a.seed)).toEqual(
       a.mk,
@@ -137,7 +157,7 @@ describe("device key", () => {
     const a = await firstDevice();
     server.devices.get(a.deviceId)!.wrap = null;
     expect(await unlockWithDeviceKey(a.client, a.deviceId, a.seed)).toBeNull();
-    await registerDeviceKey(a.client, a.deviceId, a.mk);
+    await registerDeviceKey(a.client, a.deviceId, a.mk, null, a.tracker);
     expect(
       unlockWithDeviceKey(a.client, a.deviceId, a.seed),
     ).rejects.toBeInstanceOf(DecryptionError);
@@ -282,7 +302,7 @@ describe("pairing", () => {
     const offer = await createPairingOffer(a.client);
     await enrollWithPairingCode(FAKE_SERVER_URL, server.transport, offer.code);
     await expect(
-      completePairing(a.client, offer, a.deviceId, a.mk),
+      completePairing(a.client, offer, a.deviceId, a.mk, a.tracker),
     ).rejects.toBeInstanceOf(StaleMasterKeyError);
   });
 });
@@ -297,18 +317,22 @@ describe("revocation and rotation", () => {
     const vkBefore = openVaultKey(a.mk, notes.record);
     const wrappedBefore = server.vaults.map((v) => v.wrappedVK);
 
-    await a.client.deleteDevice(c.deviceId);
+    await revokeDevice(a.client, a.mk, c.deviceId, a.tracker);
     await expect(c.client.listDevices()).rejects.toMatchObject({
       status: 401,
     });
-    const prepared = await prepareRotation(a.client, PASSPHRASE, {
-      kind: "new",
-    });
-    expect(server.keyring.version).toBe(1); // nothing sent yet
+    const before = server.keyring.version;
+    const prepared = await prepareRotation(
+      a.client,
+      PASSPHRASE,
+      { kind: "new" },
+      a.tracker,
+    );
+    expect(server.keyring.version).toBe(before); // nothing sent yet
     const result = await prepared.commit();
 
     expect(result.mk).not.toEqual(a.mk);
-    expect(result.version).toBe(2);
+    expect(result.version).toBe(before + 1);
     expect(result.devices).toBe(2);
     expect(result.skippedVaults).toEqual([]);
     expect(result.vaults.map((v) => v.vaultId)).toEqual([
@@ -396,10 +420,11 @@ describe("revocation and rotation", () => {
 
   test("a wrong passphrase stops it before anything is sent", async () => {
     const a = await firstDevice();
+    const before = server.keyring.version;
     await expect(
       prepareRotation(a.client, "wrong passphrase", { kind: "new" }),
     ).rejects.toBeInstanceOf(WrongPassphraseError);
-    expect(server.keyring.version).toBe(1);
+    expect(server.keyring.version).toBe(before);
   });
 
   test("devices or vaults that change meanwhile are picked up on retry", async () => {
@@ -453,9 +478,10 @@ describe("revocation and rotation", () => {
     const prepared = await prepareRotation(client, PASSPHRASE, {
       kind: "new",
     });
+    const before = server.keyring.version;
     failNext = true;
     await expect(prepared.commit()).rejects.toThrow("offline");
-    expect(server.keyring.version).toBe(1);
+    expect(server.keyring.version).toBe(before);
     const { mk } = await prepared.commit();
     expect(await unlockWithDeviceKey(a.client, a.deviceId, a.seed)).toEqual(mk);
   });
@@ -630,5 +656,282 @@ describe("device wrap adapter", () => {
         wrappedMK: new Uint8Array(1),
       }),
     ).toThrow();
+  });
+});
+
+describe("the device registry", () => {
+  const registryOf = (mk: Uint8Array) =>
+    openRegistry(server.keyring.keyring!, mk, new MemoryRegistryTracker())!;
+  const keyOf = (deviceId: string) =>
+    server.devices.get(deviceId)!.wrap!.xwingPublicKey;
+
+  test("follows pairing, revocation and a device's new key", async () => {
+    const a = await firstDevice();
+    expect(registryOf(a.mk).devices).toMatchObject([
+      { deviceId: a.deviceId, xwingPublicKey: keyOf(a.deviceId) },
+    ]);
+    const b = await pair(a);
+    expect(registryOf(a.mk).devices.map((d) => d.deviceId)).toEqual([
+      a.deviceId,
+      b.deviceId,
+    ]);
+    expect(registryOf(a.mk).devices[1]!.xwingPublicKey).toBe(keyOf(b.deviceId));
+
+    // A new key (after a lock, say) replaces the old entry.
+    await registerDeviceKey(a.client, a.deviceId, a.mk, null, a.tracker);
+    expect(registryOf(a.mk).devices).toMatchObject([
+      { deviceId: b.deviceId },
+      { deviceId: a.deviceId, xwingPublicKey: keyOf(a.deviceId) },
+    ]);
+
+    await revokeDevice(a.client, a.mk, b.deviceId, a.tracker);
+    expect(registryOf(a.mk).devices.map((d) => d.deviceId)).toEqual([
+      a.deviceId,
+    ]);
+    expect(a.tracker.highest()).toBe(registryOf(a.mk).version);
+  });
+
+  test("a rotation re-seals it under the new MK with a higher version", async () => {
+    const a = await firstDevice();
+    await pair(a);
+    const before = registryOf(a.mk);
+    const { mk, registryVersion } = await (
+      await prepareRotation(a.client, PASSPHRASE, { kind: "new" }, a.tracker)
+    ).commit();
+    const after = registryOf(mk);
+    expect(after.version).toBe(before.version + 1);
+    expect(registryVersion).toBe(after.version);
+    expect(after.devices).toEqual(before.devices);
+    expect(a.tracker.highest()).toBe(after.version);
+    expect(() => registryOf(a.mk)).toThrow("does not open");
+  });
+
+  test("a rotation that races a pairing carries on with the new registry", async () => {
+    const a = await firstDevice();
+    const token = [...server.tokens].find(([, id]) => id === a.deviceId)![0];
+    let raced = false;
+    const client = new AccountClient(
+      FAKE_SERVER_URL,
+      async (req) => {
+        if (!raced && req.url.endsWith("/v1/keyring/rotate")) {
+          raced = true;
+          await pair(a);
+        }
+        return server.transport(req);
+      },
+      token,
+    );
+    const result = await (
+      await prepareRotation(client, PASSPHRASE, { kind: "new" }, a.tracker)
+    ).commit();
+    expect(raced).toBe(true);
+    expect(result.devices).toBe(2);
+    expect(registryOf(result.mk).devices).toHaveLength(2);
+  });
+
+  test("an account without one cannot pair, register a key or rotate", async () => {
+    const a = await firstDevice();
+    // As the keyring of an account made before the registry.
+    server.keyring.keyring = { ...server.keyring.keyring! };
+    delete server.keyring.keyring.deviceRegistry;
+    // To a device that never saw a registry (an old account), it is missing.
+    const fresh = () => new MemoryRegistryTracker();
+    await expect(
+      registerDeviceKey(a.client, a.deviceId, a.mk, null, fresh()),
+    ).rejects.toBeInstanceOf(RegistryMissingError);
+    await expect(
+      prepareRotation(a.client, PASSPHRASE, { kind: "new" }, fresh()),
+    ).rejects.toBeInstanceOf(RegistryMissingError);
+    const offer = await createPairingOffer(a.client);
+    await enrollWithPairingCode(FAKE_SERVER_URL, server.transport, offer.code);
+    await expect(
+      completePairing(a.client, offer, a.deviceId, a.mk, fresh()),
+    ).rejects.toBeInstanceOf(RegistryMissingError);
+    // To a device that saw one, its disappearance is a rollback.
+    await expect(
+      completePairing(a.client, offer, a.deviceId, a.mk, a.tracker),
+    ).rejects.toBeInstanceOf(RegistryRollbackError);
+  });
+});
+
+describe("a compromised server", () => {
+  /** Adds a device of the server's own, with a wrap of some MK to its key. */
+  function injectDevice(pairedBy: string): string {
+    const deviceId = "device-attacker";
+    const attacker = generateDeviceKeyPair();
+    server.devices.set(deviceId, {
+      deviceId,
+      enrolledVia: "pairing",
+      createdAt: 99,
+      pairedBy,
+      enrolmentKey: null,
+      wrap: encodeDeviceWrap(
+        wrapMasterKeyForDevice(
+          generateMasterKey(),
+          deviceId,
+          attacker.publicKey,
+        ),
+      ),
+    });
+    return deviceId;
+  }
+
+  const rotations = () =>
+    server.requests.filter((r) => r.url.endsWith("/v1/keyring/rotate"));
+
+  test("an extra recipient injected at rotation gets nothing", async () => {
+    const a = await firstDevice();
+    await pair(a);
+    const prepared = await prepareRotation(
+      a.client,
+      PASSPHRASE,
+      { kind: "new" },
+      a.tracker,
+    );
+    const evil = injectDevice(a.deviceId);
+    const keyring = server.keyring;
+    const attempt = prepared.commit();
+    await expect(attempt).rejects.toBeInstanceOf(UntrustedDevicesError);
+    await expect(attempt).rejects.toMatchObject({ deviceIds: [evil] });
+    await expect(attempt).rejects.toThrow("may be compromised");
+    expect(rotations()).toEqual([]);
+    expect(server.keyring).toBe(keyring);
+
+    // Once it is revoked, the same rotation goes through, without it.
+    await revokeDevice(a.client, a.mk, evil, a.tracker);
+    const result = await prepared.commit();
+    expect(result.devices).toBe(2);
+  });
+
+  test("a device's key swapped for the server's is refused", async () => {
+    const a = await firstDevice();
+    const b = await pair(a);
+    // The server stores a wrap to its own key under b's ID, as if b had
+    // registered a new key.
+    const attacker = generateDeviceKeyPair();
+    server.devices.get(b.deviceId)!.wrap = encodeDeviceWrap(
+      wrapMasterKeyForDevice(
+        generateMasterKey(),
+        b.deviceId,
+        attacker.publicKey,
+      ),
+    );
+    await expect(
+      (
+        await prepareRotation(a.client, PASSPHRASE, { kind: "new" }, a.tracker)
+      ).commit(),
+    ).rejects.toMatchObject({
+      name: "UntrustedDevicesError",
+      deviceIds: [b.deviceId],
+    });
+    expect(rotations()).toEqual([]);
+  });
+
+  test("a rolled-back registry is refused", async () => {
+    const a = await firstDevice();
+    const b = await pair(a);
+    const old = structuredClone(server.keyring);
+    const bDevice = structuredClone(server.devices.get(b.deviceId)!);
+    await revokeDevice(a.client, a.mk, b.deviceId, a.tracker);
+
+    // The server serves the registry from before the revocation, which
+    // still lists b, and brings b back.
+    server.keyring = old;
+    server.devices.set(b.deviceId, bDevice);
+    await expect(
+      prepareRotation(a.client, PASSPHRASE, { kind: "new" }, a.tracker),
+    ).rejects.toBeInstanceOf(RegistryRollbackError);
+    await expect(
+      registerDeviceKey(a.client, a.deviceId, a.mk, a.seed, a.tracker),
+    ).rejects.toBeInstanceOf(RegistryRollbackError);
+  });
+
+  test("a registry the server made does not open", async () => {
+    const a = await firstDevice();
+    const fakeMk = generateMasterKey();
+    const evil = injectDevice(a.deviceId);
+    server.keyring.keyring = {
+      ...server.keyring.keyring!,
+      deviceRegistry: sealRegistry(fakeMk, {
+        v: 1,
+        version: 50,
+        devices: [
+          {
+            deviceId: evil,
+            xwingPublicKey: server.devices.get(evil)!.wrap!.xwingPublicKey,
+            addedAt: 1,
+          },
+        ],
+      }),
+    };
+    await expect(
+      prepareRotation(a.client, PASSPHRASE, { kind: "new" }, a.tracker),
+    ).rejects.toThrow("does not open");
+    expect(rotations()).toEqual([]);
+  });
+
+  test("a stolen device token alone cannot change wraps, keys or devices", async () => {
+    const a = await firstDevice();
+    const b = await pair(a);
+    // The thief has b's data.json (its token) but not MK.
+    const thief = b.client;
+    const guess = generateMasterKey();
+    const forged = encodeDeviceWrap(
+      wrapMasterKeyForDevice(
+        generateMasterKey(),
+        a.deviceId,
+        base64UrlToBytes(server.devices.get(a.deviceId)!.wrap!.xwingPublicKey),
+      ),
+    );
+    const refused = { status: 403, code: "invalid_management_proof" };
+    await expect(thief.putDevice(forged, guess)).rejects.toMatchObject(refused);
+    await expect(thief.deleteDevice(a.deviceId, guess)).rejects.toMatchObject(
+      refused,
+    );
+    await expect(
+      thief.putKeyring(server.keyring.version, server.keyring.keyring!, guess),
+    ).rejects.toMatchObject(refused);
+    // And without any proof, as an old plugin would send it.
+    const token = [...server.tokens].find(([, id]) => id === b.deviceId)![0];
+    const bare = await server.transport({
+      method: "DELETE",
+      url: `${FAKE_SERVER_URL}/v1/devices/${a.deviceId}`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(bare.status).toBe(403);
+    expect(new TextDecoder().decode(bare.body)).toContain(
+      "management_proof_required",
+    );
+    expect(server.devices.has(a.deviceId)).toBe(true);
+    expect(await unlockWithDeviceKey(a.client, a.deviceId, a.seed)).toEqual(
+      a.mk,
+    );
+  });
+
+  test("a proof cannot be replayed", async () => {
+    const a = await firstDevice();
+    const b = await pair(a);
+    let captured: Parameters<typeof server.transport>[0] | undefined;
+    const client = new AccountClient(
+      FAKE_SERVER_URL,
+      async (req) => {
+        if (req.method === "DELETE") captured = req;
+        return server.transport(req);
+      },
+      [...server.tokens].find(([, id]) => id === a.deviceId)![0],
+    );
+    await revokeDevice(client, a.mk, b.deviceId, a.tracker);
+    // Re-enrol b, then replay the captured revocation.
+    const c = await pair(a);
+    const replay = await server.transport({
+      ...captured!,
+      url: captured!.url.replace(b.deviceId, c.deviceId),
+    });
+    expect(replay.status).toBe(403);
+    const again = await server.transport(captured!);
+    expect(new TextDecoder().decode(again.body)).toContain(
+      "management_proof_replayed",
+    );
+    expect(server.devices.has(c.deviceId)).toBe(true);
   });
 });

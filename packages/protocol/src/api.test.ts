@@ -29,6 +29,9 @@ import {
   PutCheckpointResponse,
   PutChunkResponse,
   PutDeviceRequest,
+  formatManagementProof,
+  managementProofMessage,
+  parseManagementProof,
   PutKeyringRequest,
   PutKeyringResponse,
   wsProtocols,
@@ -110,10 +113,30 @@ describe("keyring", () => {
     rejects(GetKeyringResponse, { version: 3 });
     rejects(GetKeyringResponse, { version: -1, keyring: null });
     rejects(GetKeyringResponse, { version: 1, keyring: { v: 1 } });
+    accepts(GetKeyringResponse, {
+      version: 0,
+      keyring: null,
+      managementKeySet: false,
+    });
+    rejects(GetKeyringResponse, {
+      version: 0,
+      keyring: null,
+      managementKeySet: 1,
+    });
   });
 
   test("PUT and its 409", () => {
     accepts(PutKeyringRequest, { expectedVersion: 0, keyring });
+    accepts(PutKeyringRequest, {
+      expectedVersion: 0,
+      keyring,
+      managementKey: bytes,
+    });
+    rejects(PutKeyringRequest, {
+      expectedVersion: 0,
+      keyring,
+      managementKey: "",
+    });
     rejects(PutKeyringRequest, { expectedVersion: 0, keyring: null });
     rejects(PutKeyringRequest, { keyring });
     accepts(PutKeyringResponse, { version: 1 });
@@ -157,6 +180,7 @@ test("keyring rotation", () => {
   const request = {
     expectedVersion: 3,
     keyring,
+    managementKey: bytes,
     devices: [wrap],
     vaults: [{ vaultId: record.vaultId, wrappedVK: bytes }],
   };
@@ -166,7 +190,46 @@ test("keyring rotation", () => {
   rejects(RotateKeyringRequest, { ...request, vaults: [{ vaultId: "../x" }] });
   rejects(RotateKeyringRequest, { ...request, devices: [{ deviceId }] });
   rejects(RotateKeyringRequest, { ...request, expectedVersion: -1 });
+  rejects(RotateKeyringRequest, { ...request, managementKey: undefined });
   accepts(RotateKeyringResponse, { version: 4 });
+});
+
+describe("management proofs", () => {
+  const nonce = "A".repeat(22);
+  const mac = "b".repeat(43);
+
+  test("the message has one field per line, the method in upper case", () => {
+    expect(
+      managementProofMessage({
+        method: "put",
+        path: "/v1/keyring",
+        bodySha256: "ab",
+        timestamp: 5,
+        nonce,
+      }),
+    ).toBe(`r2os/v1/management-request\nPUT\n/v1/keyring\nab\n5\n${nonce}`);
+  });
+
+  test("the header round-trips", () => {
+    const proof = { timestamp: 1_700_000_000_000, nonce, mac };
+    expect(parseManagementProof(formatManagementProof(proof))).toEqual(proof);
+  });
+
+  test("malformed headers parse to null", () => {
+    for (const bad of [
+      null,
+      undefined,
+      "",
+      `1.${nonce}`,
+      `x.${nonce}.${mac}`,
+      `01.${nonce}.${mac}`,
+      `1.${nonce}x.${mac}`,
+      `1.${nonce}.${mac}=`,
+      `1.${nonce}.${mac}.extra`,
+    ]) {
+      expect(parseManagementProof(bad)).toBeNull();
+    }
+  });
 });
 
 test("vaults", () => {

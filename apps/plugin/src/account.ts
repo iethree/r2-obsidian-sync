@@ -3,14 +3,18 @@
 // engine's `HttpApiClient`. No Obsidian dependency, so it is tested with a
 // fake server.
 
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   DecryptionError,
+  deriveManagementKey,
   deriveVaultSubkeys,
   formatRecoveryKey,
   generateMasterKey,
   generateRecoveryKey,
   generateVaultKey,
   type KdfParams,
+  managementMac,
   newKdfParams,
   open,
   randomBytes,
@@ -32,12 +36,15 @@ import {
   EnrollResponse,
   ErrorResponse,
   FORMAT_VERSION,
+  formatManagementProof,
   GetDeviceResponse,
   GetKeyringResponse,
   type Keyring,
   KeyringConflictResponse,
   ListDevicesResponse,
   ListVaultsResponse,
+  MANAGEMENT_PROOF_HEADER,
+  managementProofMessage,
   PutKeyringResponse,
   type RotateKeyringRequest,
   RotateKeyringResponse,
@@ -45,6 +52,7 @@ import {
   type VaultRecord,
 } from "@privatesync/protocol";
 import { decodeKeyring, encodeKeyring } from "./keyring.ts";
+import { sealRegistry } from "./registry.ts";
 import { ApiError } from "./sync/api.ts";
 import type {
   HttpRequest,
@@ -85,12 +93,19 @@ export function headSocketUrl(serverUrl: string, vaultId: string): string {
   return serverUrl.replace(/^http/, "ws") + routes.ws(vaultId);
 }
 
-/** The account routes of §5.1 that setup and unlock need. */
+/**
+ * The account routes of §5.1 that setup and unlock need. The sensitive ones
+ * (keyring writes, rotation, device wrap writes, revocation) take the
+ * management key, HKDF(MK, "r2os/v1/management"), and send a proof made
+ * with it (`managementProofMessage`).
+ */
 export class AccountClient {
   constructor(
     private readonly serverUrl: string,
     private readonly transport: HttpTransport,
     private readonly deviceToken: string | null = null,
+    /** The clock management proofs carry. */
+    private readonly now: () => number = Date.now,
   ) {}
 
   /** `POST /v1/enroll`, with the admin secret or a pairing code. */
@@ -103,15 +118,27 @@ export class AccountClient {
     return json(await this.send("GET", routes.keyring()), GetKeyringResponse);
   }
 
-  /** `PUT /v1/keyring`. `{ok: false}` with the stored version on a 409. */
+  /**
+   * `PUT /v1/keyring`. `{ok: false}` with the stored version on a 409. It
+   * also sends the management key, which the server stores only if the
+   * account has none yet.
+   */
   async putKeyring(
     expectedVersion: number,
     keyring: Keyring,
+    managementKey: Uint8Array,
   ): Promise<{ ok: boolean; version: number }> {
-    const res = await this.send("PUT", routes.keyring(), {
-      expectedVersion,
-      keyring,
-    });
+    const res = await this.send(
+      "PUT",
+      routes.keyring(),
+      {
+        expectedVersion,
+        keyring,
+        managementKey: bytesToBase64Url(managementKey),
+      },
+      true,
+      managementKey,
+    );
     if (res.status === 409) {
       return {
         ok: false,
@@ -122,13 +149,22 @@ export class AccountClient {
   }
 
   /**
-   * `POST /v1/keyring/rotate`. `{ok: false}` with the error code
-   * (`version_mismatch`, `devices_mismatch` or `vaults_mismatch`) on a 409.
+   * `POST /v1/keyring/rotate`, with a proof under the current management
+   * key (the request carries the new one). `{ok: false}` with the error
+   * code (`version_mismatch`, `devices_mismatch` or `vaults_mismatch`) on a
+   * 409.
    */
   async rotateKeyring(
     request: RotateKeyringRequest,
+    managementKey: Uint8Array,
   ): Promise<{ ok: true; version: number } | { ok: false; code: string }> {
-    const res = await this.send("POST", routes.rotateKeyring(), request);
+    const res = await this.send(
+      "POST",
+      routes.rotateKeyring(),
+      request,
+      true,
+      managementKey,
+    );
     if (res.status === 409) {
       return { ok: false, code: parse(res, ErrorResponse).error.code };
     }
@@ -155,13 +191,32 @@ export class AccountClient {
     return json(res, GetDeviceResponse);
   }
 
-  async putDevice(wrap: DeviceWrap): Promise<void> {
-    ok(await this.send("PUT", routes.device(wrap.deviceId), wrap));
+  async putDevice(wrap: DeviceWrap, managementKey: Uint8Array): Promise<void> {
+    ok(
+      await this.send(
+        "PUT",
+        routes.device(wrap.deviceId),
+        wrap,
+        true,
+        managementKey,
+      ),
+    );
   }
 
   /** Revokes a device: its token, its wrap and its pairing codes. */
-  async deleteDevice(deviceId: string): Promise<void> {
-    ok(await this.send("DELETE", routes.device(deviceId)));
+  async deleteDevice(
+    deviceId: string,
+    managementKey: Uint8Array,
+  ): Promise<void> {
+    ok(
+      await this.send(
+        "DELETE",
+        routes.device(deviceId),
+        undefined,
+        true,
+        managementKey,
+      ),
+    );
   }
 
   async listVaults(): Promise<VaultRecord[]> {
@@ -181,20 +236,64 @@ export class AccountClient {
     path: string,
     body?: unknown,
     auth = true,
+    managementKey?: Uint8Array,
   ): Promise<HttpResponse> {
     const headers: Record<string, string> = {};
     if (auth) {
       if (!this.deviceToken) throw new Error("this device is not enrolled");
       headers.Authorization = `Bearer ${this.deviceToken}`;
     }
-    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const text = body === undefined ? undefined : JSON.stringify(body);
+    if (text !== undefined) headers["Content-Type"] = "application/json";
+    if (managementKey) {
+      headers[MANAGEMENT_PROOF_HEADER] = this.managementProof(
+        managementKey,
+        method,
+        path,
+        text ?? "",
+      );
+    }
     return this.transport({
       method,
       url: this.serverUrl + path,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: text,
     });
   }
+
+  private managementProof(
+    key: Uint8Array,
+    method: string,
+    path: string,
+    body: string,
+  ): string {
+    const timestamp = this.now();
+    const nonce = bytesToBase64Url(randomBytes(16));
+    const message = managementProofMessage({
+      method,
+      path,
+      bodySha256: bytesToHex(sha256(encoder.encode(body))),
+      timestamp,
+      nonce,
+    });
+    return formatManagementProof({
+      timestamp,
+      nonce,
+      mac: bytesToBase64Url(managementMac(key, message)),
+    });
+  }
+}
+
+/**
+ * True for the server's refusal of a management proof made with a key it
+ * does not hold: the MK it came from was rotated on another device.
+ */
+export function isStaleManagementKey(e: unknown): boolean {
+  return (
+    e instanceof ApiError &&
+    e.status === 403 &&
+    e.code === "invalid_management_proof"
+  );
 }
 
 function ok(res: HttpResponse): void {
@@ -271,7 +370,8 @@ export interface CreatedAccount {
 
 /**
  * Creates the account: a new MK, wrapped under the passphrase and under a new
- * recovery key, stored as keyring version 1. Fails with
+ * recovery key, with an empty device registry, stored as keyring version 1.
+ * The same write sets the account's management key. Fails with
  * {@link AccountExistsError} if the server already has a keyring.
  */
 export async function createAccount(
@@ -282,11 +382,26 @@ export async function createAccount(
   const mk = generateMasterKey();
   const recovery = generateRecoveryKey();
   const wrap = await wrapMasterKeyWithPassphrase(mk, passphrase, kdf);
-  const keyring = encodeKeyring(
-    wrap,
-    wrapMasterKeyWithRecoveryKey(mk, recovery),
-  );
-  const result = await client.putKeyring(0, keyring);
+  const keyring: Keyring = {
+    ...encodeKeyring(wrap, wrapMasterKeyWithRecoveryKey(mk, recovery)),
+    deviceRegistry: sealRegistry(mk, {
+      v: FORMAT_VERSION,
+      version: 1,
+      devices: [],
+    }),
+  };
+  if ((await client.getKeyring()).keyring) throw new AccountExistsError();
+  const managementKey = deriveManagementKey(mk);
+  let result: { ok: boolean };
+  try {
+    result = await client.putKeyring(0, keyring, managementKey);
+  } catch (e) {
+    // Another device created the account first: its key signs, not ours.
+    if (isStaleManagementKey(e)) throw new AccountExistsError();
+    throw e;
+  } finally {
+    managementKey.fill(0);
+  }
   if (!result.ok) throw new AccountExistsError();
   const recoveryKey = formatRecoveryKey(recovery);
   recovery.fill(0);

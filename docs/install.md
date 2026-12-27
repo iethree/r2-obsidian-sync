@@ -147,13 +147,40 @@ it unlocks without the passphrase. Devices are shown by the first 8
 characters of their ID. The settings tab on each device shows its full ID
 ("Server …, device …").
 
+### Your list of authorised devices
+
+Your devices keep their own encrypted list of the devices allowed to unlock
+your account, stored next to the keyring. Only a device that holds the master
+key can change it, so the server cannot add a device of its own. Pairing
+adds the new device to the list, and revoking removes it. Rotation wraps the
+new master key only to the devices on the list. If the server lists a device
+that is not on it, the plugin says the server may be compromised and does not
+rotate. Devices shows such a device with a warning: revoke it unless you know
+why it is there. Each device also remembers how new a list it has seen, and
+refuses an older one from the server.
+
+Pairing, revoking, rotating and storing keys need the master key, not only the
+device's token. So they work only while sync is unlocked, and someone who
+copies a device's `data.json` (which holds its token) cannot use them.
+
+**After updating from an earlier version:** deploy the new Worker first (see
+[deploy.md](deploy.md)), then update the plugin. Older plugins can still
+sync with the new Worker, but it refuses their pairing, revoking, rotation
+and key changes with a message asking you to update. The first time you
+unlock an updated plugin, it lists the devices that can unlock without the
+passphrase and asks you to confirm them. Turn off any you do not recognise:
+they are revoked, and you are then asked to rotate the master key. If you
+choose "Not now", pairing, revoking and rotating stay off until you confirm
+your devices in Settings > PrivateSync > Devices.
+
 ### Revoke a device
 
 In Settings > PrivateSync > Devices, click **Revoke** next to the lost
-device and confirm. This deletes the device's token and its wrapped key from
-the server at once, so it can no longer reach the Worker or unlock from the
-server. The device you are using has no Revoke button: revoke it from
-another device.
+device and confirm. (Unlock sync first if the button is greyed out.) This
+removes the device from your list of authorised devices, then deletes its
+token and its wrapped key from the server at once, so it can no longer reach
+the Worker or unlock from the server. The device you are using has no Revoke
+button: revoke it from another device.
 
 Revoking does not change any keys. A revoked device that kept a copy of the
 master key could still open vault keys it gets hold of, so the plugin goes
@@ -162,9 +189,10 @@ straight on to rotate the master key (next section).
 ### Rotate the master key
 
 Rotation makes a new master key and rewraps every vault key, every remaining
-device, your passphrase and your recovery key under it, in one request. Files
-are not re-encrypted: the vault keys stay the same. A device that was revoked
-before the rotation cannot open anything wrapped under the new key.
+device on your list of authorised devices, your passphrase and your recovery
+key under it, in one request. Files are not re-encrypted: the vault keys stay
+the same. A device that was revoked before the rotation cannot open anything
+wrapped under the new key.
 
 Rotation opens by itself after a revocation. You can also start it from
 Devices > **Rotate master key** > Rotate. It asks for:

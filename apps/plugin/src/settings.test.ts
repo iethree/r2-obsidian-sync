@@ -53,6 +53,18 @@ test("keeps string vault key commitments only", () => {
   expect(loadSettings({ rotationPending: true }).rotationPending).toBe(true);
 });
 
+test("the highest device registry version seen: a non-negative integer", () => {
+  expect(loadSettings({}).deviceRegistryVersion).toBe(0);
+  expect(loadSettings({ deviceRegistryVersion: 7 }).deviceRegistryVersion).toBe(
+    7,
+  );
+  for (const bad of [-1, 1.5, Number.NaN, "7"]) {
+    expect(
+      loadSettings({ deviceRegistryVersion: bad }).deviceRegistryVersion,
+    ).toBe(0);
+  }
+});
+
 test("clamps the debounce", () => {
   expect(
     loadSettings({ debounceQuietMs: 1, debounceMaxWaitMs: 1e12 }),

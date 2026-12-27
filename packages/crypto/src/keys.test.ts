@@ -4,7 +4,10 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, randomBytes, utf8Encode } from "./bytes.ts";
 import { DecryptionError } from "./envelope.ts";
 import { type KdfParams, newKdfParams } from "./kdf.ts";
+import { hmac } from "@noble/hashes/hmac.js";
+import { encodeAad, open, seal } from "./envelope.ts";
 import {
+  deriveManagementKey,
   deriveVaultSubkeys,
   formatRecoveryKey,
   generateDeviceKeyPair,
@@ -13,8 +16,11 @@ import {
   generateVaultKey,
   HKDF_INFO,
   hkdfSha256,
+  managementMac,
+  openDeviceRegistry,
   parseRecoveryKey,
   rewrapMasterKeyWithPassphrase,
+  sealDeviceRegistry,
   unwrapMasterKeyForDevice,
   unwrapMasterKeyWithPassphrase,
   unwrapMasterKeyWithRecoveryKey,
@@ -351,6 +357,54 @@ describe("vault key commitment", () => {
     for (const k of [sub.content, sub.meta, sub.id, vk]) {
       expect(k).not.toEqual(c);
     }
+  });
+});
+
+describe("device registry", () => {
+  test("only the MK it was sealed under opens it", () => {
+    const mk = generateMasterKey();
+    const plaintext = utf8Encode('{"v":1}');
+    const sealed = sealDeviceRegistry(mk, plaintext);
+    expect(openDeviceRegistry(mk, sealed)).toEqual(plaintext);
+    expect(() => openDeviceRegistry(generateMasterKey(), sealed)).toThrow(
+      DecryptionError,
+    );
+    const flipped = sealed.slice();
+    flipped[flipped.length - 1]! ^= 1;
+    expect(() => openDeviceRegistry(mk, flipped)).toThrow(DecryptionError);
+  });
+
+  test("is sealed under HKDF(MK, r2os/v1/device-registry) with its own AAD type", () => {
+    const mk = generateMasterKey();
+    const key = hkdfSha256(mk, "r2os/v1/device-registry");
+    const ctx = { vaultId: "", type: "device-registry", id: "" } as const;
+    const sealed = sealDeviceRegistry(mk, utf8Encode("x"));
+    expect(open(key, sealed, ctx)).toEqual(utf8Encode("x"));
+    // Another slot's envelope under the same key does not open as a registry.
+    const other = seal(key, utf8Encode("x"), { ...ctx, type: "mk-device" });
+    expect(() => openDeviceRegistry(mk, other)).toThrow(DecryptionError);
+    expect(encodeAad(ctx)).not.toEqual(
+      encodeAad({ ...ctx, type: "mk-device" }),
+    );
+  });
+});
+
+describe("management key", () => {
+  test("is HKDF(MK, r2os/v1/management), distinct from MK's other keys", () => {
+    const mk = generateMasterKey();
+    const k = deriveManagementKey(mk);
+    expect(k).toEqual(hkdfSha256(mk, "r2os/v1/management"));
+    expect(k).not.toEqual(hkdfSha256(mk, HKDF_INFO.deviceRegistry));
+    expect(k).not.toEqual(hkdfSha256(mk, HKDF_INFO.vaultKeyKek));
+    expect(deriveManagementKey(generateMasterKey())).not.toEqual(k);
+  });
+
+  test("managementMac is HMAC-SHA256 over the UTF-8 message", () => {
+    const k = deriveManagementKey(generateMasterKey());
+    expect(managementMac(k, "PUT\n/v1/keyring")).toEqual(
+      hmac(sha256, k, utf8Encode("PUT\n/v1/keyring")),
+    );
+    expect(() => managementMac(new Uint8Array(16), "x")).toThrow();
   });
 });
 

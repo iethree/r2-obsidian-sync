@@ -43,13 +43,16 @@ export type KdfParams = z.infer<typeof KdfParams>;
 /**
  * The account keyring, stored opaquely in AccountDO. `wrappedMK` is MK wrapped
  * under the passphrase KEK. `recoveryWrappedMK`, if set, is MK wrapped under
- * the printable recovery key.
+ * the printable recovery key. `deviceRegistry`, if set, is the sealed
+ * {@link DeviceRegistry}: the devices that may hold a wrap of MK. Accounts
+ * made before it existed have none until a device confirms their devices.
  */
 export const Keyring = z.object({
   v: V1,
   kdf: KdfParams,
   wrappedMK: NonEmptyBytes,
   recoveryWrappedMK: NonEmptyBytes.optional(),
+  deviceRegistry: NonEmptyBytes.optional(),
 });
 export type Keyring = z.infer<typeof Keyring>;
 
@@ -69,6 +72,35 @@ export const DeviceWrap = z.object({
   pairingProof: NonEmptyBytes.optional(),
 });
 export type DeviceWrap = z.infer<typeof DeviceWrap>;
+
+/** A device the account's devices have authorised to hold a wrap of MK. */
+export const DeviceRegistryEntry = z.object({
+  deviceId: DeviceId,
+  xwingPublicKey: NonEmptyBytes,
+  /** When a device added it (that device's clock). */
+  addedAt: Timestamp,
+});
+export type DeviceRegistryEntry = z.infer<typeof DeviceRegistryEntry>;
+
+/**
+ * The decrypted device registry. It is sealed under a key derived from MK
+ * and kept in the keyring's `deviceRegistry`, so only a device that holds MK
+ * can change it and the server cannot add a recipient. Clients wrap MK only
+ * to keys listed here, and refuse a device list from the server that has a
+ * wrapped device this does not. `version` goes up by one with every change,
+ * and survives MK rotation, so a client that remembers the highest version
+ * it has seen can detect a server that serves an older registry.
+ */
+export const DeviceRegistry = z.object({
+  v: V1,
+  version: z.int().min(1),
+  devices: z
+    .array(DeviceRegistryEntry)
+    .refine((d) => new Set(d.map((e) => e.deviceId)).size === d.length, {
+      message: "device IDs must be unique",
+    }),
+});
+export type DeviceRegistry = z.infer<typeof DeviceRegistry>;
 
 /**
  * One entry of the vault registry. `encName` is the vault name encrypted with

@@ -86,6 +86,7 @@ describe("envelope round trips", () => {
     "mk-passphrase",
     "mk-recovery",
     "mk-device",
+    "device-registry",
   ];
   for (const type of types) {
     test(type, () => {

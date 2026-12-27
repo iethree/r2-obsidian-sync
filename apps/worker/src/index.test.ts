@@ -127,6 +127,7 @@ test("enrols and authenticates through AccountDO", async () => {
   expect(GetKeyringResponse.parse(await keyring.json())).toEqual({
     version: 0,
     keyring: null,
+    managementKeySet: false,
   });
 
   const denied = await worker.fetch(

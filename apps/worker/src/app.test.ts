@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   ADMIN_SECRET_HEADER,
+  MANAGEMENT_PROOF_HEADER,
+  MANAGEMENT_PROOF_MAX_SKEW_MS,
   CreatePairingCodeResponse,
   EnrollResponse,
   ErrorResponse,
@@ -22,6 +24,12 @@ import {
   vaultRecord,
 } from "./fixtures.test-helpers.ts";
 import { MAX_JSON_BODY_BYTES } from "./http.ts";
+import {
+  MANAGEMENT_KEY,
+  managementProof,
+  NEXT_MANAGEMENT_KEY,
+  nonce,
+} from "./management.test-helpers.ts";
 import { testServices, type TestServices } from "./services.test-helpers.ts";
 import { FakeClock } from "./sqlite.test-helpers.ts";
 
@@ -39,6 +47,11 @@ interface CallOptions {
   token?: string;
   body?: unknown;
   headers?: Record<string, string>;
+  /**
+   * Adds a management proof for the request, under {@link MANAGEMENT_KEY}
+   * unless another key is given. A string is sent as the header as it is.
+   */
+  proof?: true | { key?: string; nonce?: string; timestamp?: number } | string;
 }
 
 function call(method: string, path: string, options: CallOptions = {}) {
@@ -53,6 +66,17 @@ function call(method: string, path: string, options: CallOptions = {}) {
         ? options.body
         : JSON.stringify(options.body);
     headers.set("Content-Type", "application/json");
+  }
+  if (options.proof !== undefined) {
+    headers.set(
+      MANAGEMENT_PROOF_HEADER,
+      typeof options.proof === "string"
+        ? options.proof
+        : managementProof(method, path, body ?? "", {
+            timestamp: clock.now(),
+            ...(options.proof === true ? {} : options.proof),
+          }),
+    );
   }
   const request = new Request(`https://sync.example.test${path}`, {
     method,
@@ -80,6 +104,20 @@ async function mintPairingCode(token: string): Promise<string> {
   const response = await call("POST", routes.pairingCodes(), { token });
   expect(response.status).toBe(201);
   return CreatePairingCodeResponse.parse(await response.json()).pairingCode;
+}
+
+/** Stores the first keyring, which sets {@link MANAGEMENT_KEY}. */
+async function createKeyring(token: string) {
+  const response = await call("PUT", routes.keyring(), {
+    token,
+    body: {
+      expectedVersion: 0,
+      keyring: keyring(),
+      managementKey: MANAGEMENT_KEY,
+    },
+    proof: true,
+  });
+  expect(response.status).toBe(200);
 }
 
 function enrollWithCode(pairingCode: string) {
@@ -222,11 +260,17 @@ describe("keyring", () => {
     expect(GetKeyringResponse.parse(await response.json())).toEqual({
       version: 0,
       keyring: null,
+      managementKeySet: false,
     });
 
     response = await call("PUT", routes.keyring(), {
       token,
-      body: { expectedVersion: 0, keyring: keyring() },
+      body: {
+        expectedVersion: 0,
+        keyring: keyring(),
+        managementKey: MANAGEMENT_KEY,
+      },
+      proof: true,
     });
     expect(response.status).toBe(200);
     expect(PutKeyringResponse.parse(await response.json())).toEqual({
@@ -237,18 +281,17 @@ describe("keyring", () => {
     expect(GetKeyringResponse.parse(await response.json())).toEqual({
       version: 1,
       keyring: keyring(),
+      managementKeySet: true,
     });
   });
 
   test("a stale version gets 409 with the stored version", async () => {
     const { deviceToken: token } = await enrollAdmin();
-    await call("PUT", routes.keyring(), {
-      token,
-      body: { expectedVersion: 0, keyring: keyring() },
-    });
+    await createKeyring(token);
     const response = await call("PUT", routes.keyring(), {
       token,
       body: { expectedVersion: 0, keyring: keyring("AA") },
+      proof: true,
     });
     expect(response.status).toBe(409);
     expect(KeyringConflictResponse.parse(await response.json())).toEqual({
@@ -266,16 +309,33 @@ describe("keyring", () => {
       await call("PUT", routes.keyring(), {
         token,
         body: { expectedVersion: 0, keyring: { v: 1 } },
+        proof: true,
       }),
       400,
       "invalid_request",
     );
+  });
+
+  test("a keyring without its device registry is refused", async () => {
+    const { deviceToken: token } = await enrollAdmin();
+    await createKeyring(token);
+    const put = (expectedVersion: number, k: unknown) =>
+      call("PUT", routes.keyring(), {
+        token,
+        body: { expectedVersion, keyring: k },
+        proof: true,
+      });
+    expect((await put(1, { ...keyring(), deviceRegistry: "Rg" })).status).toBe(
+      200,
+    );
+    await expectError(await put(2, keyring()), 400, "registry_required");
   });
 });
 
 describe("devices", () => {
   test("PUT then GET a wrap", async () => {
     const { deviceId, deviceToken: token } = await enrollAdmin();
+    await createKeyring(token);
     await expectError(
       await call("GET", routes.device(deviceId), { token }),
       404,
@@ -284,6 +344,7 @@ describe("devices", () => {
     const put = await call("PUT", routes.device(deviceId), {
       token,
       body: deviceWrap(deviceId),
+      proof: true,
     });
     expect(put.status).toBe(204);
     const get = await call("GET", routes.device(deviceId), { token });
@@ -293,8 +354,9 @@ describe("devices", () => {
     );
   });
 
-  test("one device can store another's wrap", async () => {
+  test("one device can store another's wrap, with a management proof", async () => {
     const first = await enrollAdmin();
+    await createKeyring(first.deviceToken);
     const second = EnrollResponse.parse(
       await (
         await enrollWithCode(await mintPairingCode(first.deviceToken))
@@ -303,16 +365,19 @@ describe("devices", () => {
     const put = await call("PUT", routes.device(second.deviceId), {
       token: first.deviceToken,
       body: deviceWrap(second.deviceId),
+      proof: true,
     });
     expect(put.status).toBe(204);
   });
 
   test("PUT rejects a body for another device, and unknown devices", async () => {
     const { deviceId, deviceToken: token } = await enrollAdmin();
+    await createKeyring(token);
     await expectError(
       await call("PUT", routes.device(deviceId), {
         token,
         body: deviceWrap("device-OTHER123"),
+        proof: true,
       }),
       400,
       "invalid_request",
@@ -321,6 +386,7 @@ describe("devices", () => {
       await call("PUT", routes.device("device-OTHER123"), {
         token,
         body: deviceWrap("device-OTHER123"),
+        proof: true,
       }),
       404,
       "not_found",
@@ -339,13 +405,16 @@ describe("devices", () => {
   test("DELETE revokes the device's token", async () => {
     const first = await enrollAdmin();
     const second = await enrollAdmin();
+    await createKeyring(first.deviceToken);
     await call("PUT", routes.device(second.deviceId), {
       token: second.deviceToken,
       body: deviceWrap(second.deviceId),
+      proof: true,
     });
 
     const response = await call("DELETE", routes.device(second.deviceId), {
       token: first.deviceToken,
+      proof: true,
     });
     expect(response.status).toBe(204);
 
@@ -364,6 +433,7 @@ describe("devices", () => {
     await expectError(
       await call("DELETE", routes.device(second.deviceId), {
         token: first.deviceToken,
+        proof: true,
       }),
       404,
       "not_found",
@@ -376,8 +446,10 @@ describe("devices", () => {
 
   test("a device can revoke itself", async () => {
     const { deviceId, deviceToken: token } = await enrollAdmin();
+    await createKeyring(token);
     expect(
-      (await call("DELETE", routes.device(deviceId), { token })).status,
+      (await call("DELETE", routes.device(deviceId), { token, proof: true }))
+        .status,
     ).toBe(204);
     await expectError(
       await call("GET", routes.keyring(), { token }),
@@ -388,9 +460,11 @@ describe("devices", () => {
 
   test("a revoked device's pairing codes stop working", async () => {
     const first = await enrollAdmin();
+    await createKeyring(first.deviceToken);
     const code = await mintPairingCode(first.deviceToken);
     await call("DELETE", routes.device(first.deviceId), {
       token: first.deviceToken,
+      proof: true,
     });
     await expectError(await enrollWithCode(code), 401, "invalid_pairing_code");
   });
@@ -440,13 +514,11 @@ describe("GET /v1/devices", () => {
 describe("POST /v1/keyring/rotate", () => {
   test("applies, then 409s with the reason when anything is stale", async () => {
     const { deviceId, deviceToken: token } = await enrollAdmin();
-    await call("PUT", routes.keyring(), {
-      token,
-      body: { expectedVersion: 0, keyring: keyring() },
-    });
+    await createKeyring(token);
     await call("PUT", routes.device(deviceId), {
       token,
       body: deviceWrap(deviceId),
+      proof: true,
     });
     await call("POST", routes.vaults(), {
       token,
@@ -455,6 +527,7 @@ describe("POST /v1/keyring/rotate", () => {
     const request = {
       expectedVersion: 1,
       keyring: keyring("Ag"),
+      managementKey: NEXT_MANAGEMENT_KEY,
       devices: [{ ...deviceWrap(deviceId), wrappedMK: "Aw" }],
       vaults: [{ vaultId: "vault_0123456789", wrappedVK: "BA" }],
     };
@@ -463,6 +536,7 @@ describe("POST /v1/keyring/rotate", () => {
       await call("POST", routes.rotateKeyring(), {
         token,
         body: { ...request, expectedVersion: 0 },
+        proof: true,
       }),
       409,
       "version_mismatch",
@@ -471,6 +545,7 @@ describe("POST /v1/keyring/rotate", () => {
       await call("POST", routes.rotateKeyring(), {
         token,
         body: { ...request, devices: [] },
+        proof: true,
       }),
       409,
       "devices_mismatch",
@@ -479,6 +554,7 @@ describe("POST /v1/keyring/rotate", () => {
       await call("POST", routes.rotateKeyring(), {
         token,
         body: { ...request, vaults: [] },
+        proof: true,
       }),
       409,
       "vaults_mismatch",
@@ -487,6 +563,7 @@ describe("POST /v1/keyring/rotate", () => {
     const ok = await call("POST", routes.rotateKeyring(), {
       token,
       body: request,
+      proof: true,
     });
     expect(ok.status).toBe(200);
     expect(RotateKeyringResponse.parse(await ok.json())).toEqual({
@@ -505,13 +582,179 @@ describe("POST /v1/keyring/rotate", () => {
 
   test("rejects a malformed request", async () => {
     const { deviceToken: token } = await enrollAdmin();
+    await createKeyring(token);
     await expectError(
       await call("POST", routes.rotateKeyring(), {
         token,
         body: { expectedVersion: 1, keyring: keyring() },
+        proof: true,
       }),
       400,
       "invalid_request",
+    );
+  });
+
+  test("a rotation replaces the management key", async () => {
+    const { deviceId, deviceToken: token } = await enrollAdmin();
+    await createKeyring(token);
+    const rotated = await call("POST", routes.rotateKeyring(), {
+      token,
+      body: {
+        expectedVersion: 1,
+        keyring: keyring("Ag"),
+        managementKey: NEXT_MANAGEMENT_KEY,
+        devices: [],
+        vaults: [],
+      },
+      proof: true,
+    });
+    expect(rotated.status).toBe(200);
+    const put = (key: string) =>
+      call("PUT", routes.device(deviceId), {
+        token,
+        body: deviceWrap(deviceId),
+        proof: { key },
+      });
+    await expectError(
+      await put(MANAGEMENT_KEY),
+      403,
+      "invalid_management_proof",
+    );
+    expect((await put(NEXT_MANAGEMENT_KEY)).status).toBe(204);
+  });
+});
+
+describe("management proofs", () => {
+  let first: EnrollResponse;
+  let second: EnrollResponse;
+  beforeEach(async () => {
+    first = await enrollAdmin();
+    second = EnrollResponse.parse(
+      await (
+        await enrollWithCode(await mintPairingCode(first.deviceToken))
+      ).json(),
+    );
+    await createKeyring(first.deviceToken);
+  });
+
+  /** Each sensitive route, with a body that would succeed. */
+  const sensitive = (): [string, string, () => unknown][] => [
+    [
+      "PUT",
+      routes.keyring(),
+      () => ({ expectedVersion: 1, keyring: keyring("Ag") }),
+    ],
+    [
+      "POST",
+      routes.rotateKeyring(),
+      () => ({
+        expectedVersion: 1,
+        keyring: keyring("Ag"),
+        managementKey: NEXT_MANAGEMENT_KEY,
+        devices: [],
+        vaults: [],
+      }),
+    ],
+    ["PUT", routes.device(second.deviceId), () => deviceWrap(second.deviceId)],
+    ["DELETE", routes.device(second.deviceId), () => undefined],
+  ];
+  const names = ["PUT keyring", "POST rotate", "PUT device", "DELETE device"];
+
+  test.each(names)("%s refuses a bare device token", async (name) => {
+    const [method, path, body] = sensitive()[names.indexOf(name)]!;
+    await expectError(
+      await call(method, path, { token: first.deviceToken, body: body() }),
+      403,
+      "management_proof_required",
+    );
+    // Nothing changed.
+    expect((await services.account.getKeyring()).version).toBe(1);
+    expect(await services.account.getDeviceWrap(second.deviceId)).toBeNull();
+    expect(await services.account.authenticate(second.deviceToken)).toBe(
+      second.deviceId,
+    );
+  });
+
+  test.each(names)("%s refuses a replayed proof", async (name) => {
+    const [method, path, body] = sensitive()[names.indexOf(name)]!;
+    const fixed = { nonce: nonce() };
+    const first_ = await call(method, path, {
+      token: first.deviceToken,
+      body: body(),
+      proof: fixed,
+    });
+    expect(first_.status).toBeLessThan(300);
+    await expectError(
+      await call(method, path, {
+        token: first.deviceToken,
+        body: body(),
+        proof: fixed,
+      }),
+      403,
+      // The rotation replaced the key, so its replay no longer verifies.
+      name === "POST rotate"
+        ? "invalid_management_proof"
+        : "management_proof_replayed",
+    );
+  });
+
+  test.each(names)(
+    "%s refuses a forged, stale or mismatched proof and accepts a valid one",
+    async (name) => {
+      const [method, path, body] = sensitive()[names.indexOf(name)]!;
+      const token = first.deviceToken;
+      for (const [proof, code] of [
+        [{ key: NEXT_MANAGEMENT_KEY }, "invalid_management_proof"],
+        ["1.not-a-proof", "invalid_management_proof"],
+        [
+          { timestamp: clock.now() - MANAGEMENT_PROOF_MAX_SKEW_MS - 1 },
+          "management_proof_expired",
+        ],
+      ] as const) {
+        await expectError(
+          await call(method, path, { token, body: body(), proof }),
+          403,
+          code,
+        );
+      }
+      // A proof made for another request does not carry over.
+      const other = managementProof("GET", path, "", {
+        timestamp: clock.now(),
+      });
+      await expectError(
+        await call(method, path, { token, body: body(), proof: other }),
+        403,
+        "invalid_management_proof",
+      );
+      const ok = await call(method, path, { token, body: body(), proof: true });
+      expect(ok.status).toBeLessThan(300);
+    },
+  );
+
+  test("an account with no management key says so", async () => {
+    const fresh = testServices(clock, ADMIN_SECRET);
+    services = fresh;
+    const { deviceId, deviceToken: token } = await enrollAdmin();
+    await expectError(
+      await call("PUT", routes.device(deviceId), {
+        token,
+        body: deviceWrap(deviceId),
+        proof: true,
+      }),
+      403,
+      "management_not_set_up",
+    );
+  });
+
+  test("the proof header is allowed by CORS", async () => {
+    const response = await call("OPTIONS", routes.keyring(), {
+      headers: {
+        Origin: "app://obsidian.md",
+        "Access-Control-Request-Method": "PUT",
+      },
+    });
+    expect(response.headers.get("Access-Control-Allow-Headers")).toContain(
+      MANAGEMENT_PROOF_HEADER,
     );
   });
 });

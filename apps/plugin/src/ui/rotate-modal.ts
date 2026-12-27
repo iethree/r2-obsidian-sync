@@ -120,6 +120,7 @@ export class RotateModal extends Modal {
                   this.plugin.accountClient(),
                   passphrase,
                   kind === "keep" ? { kind, recoveryKey } : { kind },
+                  this.plugin.registryTracker,
                 );
                 if (this.prepared.newRecoveryKey) {
                   this.confirmRecoveryKey(this.prepared.newRecoveryKey);

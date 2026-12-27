@@ -13,13 +13,18 @@
 
 import {
   DecryptionError,
+  deriveManagementKey,
   type KdfParams,
   newKdfParams,
   unwrapMasterKeyWithRecoveryKey,
   wrapMasterKeyWithPassphrase,
 } from "@privatesync/crypto";
 import type { Keyring } from "@privatesync/protocol";
-import { type AccountClient, NoAccountError } from "./account.ts";
+import {
+  type AccountClient,
+  isStaleManagementKey,
+  NoAccountError,
+} from "./account.ts";
 import { parseTypedRecoveryKey, WrongRecoveryKeyError } from "./devices.ts";
 import { decodeKeyring, replacePassphraseWrap } from "./keyring.ts";
 
@@ -101,20 +106,35 @@ export async function resetPassphrase(
     kdf ?? newKdfParams({ m, t, p }),
   );
   const recoveryWrap = unlocked.keyring.recoveryWrappedMK;
+  // The keyring write needs a management proof. On an account from before
+  // management keys, the same write sets the key.
+  const managementKey = deriveManagementKey(unlocked.mk);
   let { version, keyring } = unlocked;
-  for (let attempt = 0; attempt < RESET_ATTEMPTS; attempt++) {
-    const result = await client.putKeyring(
-      version,
-      replacePassphraseWrap(keyring, wrap),
-    );
-    if (result.ok) return result.version;
-    const current = await client.getKeyring();
-    if (!current.keyring) throw new NoAccountError();
-    if (current.keyring.recoveryWrappedMK !== recoveryWrap) {
-      throw new MasterKeyChangedError();
+  try {
+    for (let attempt = 0; attempt < RESET_ATTEMPTS; attempt++) {
+      let stale = false;
+      try {
+        const result = await client.putKeyring(
+          version,
+          replacePassphraseWrap(keyring, wrap),
+          managementKey,
+        );
+        if (result.ok) return result.version;
+      } catch (e) {
+        // A rotation elsewhere replaced the management key too.
+        if (!isStaleManagementKey(e)) throw e;
+        stale = true;
+      }
+      const current = await client.getKeyring();
+      if (!current.keyring) throw new NoAccountError();
+      if (stale || current.keyring.recoveryWrappedMK !== recoveryWrap) {
+        throw new MasterKeyChangedError();
+      }
+      version = current.version;
+      keyring = current.keyring;
     }
-    version = current.version;
-    keyring = current.keyring;
+  } finally {
+    managementKey.fill(0);
   }
   throw new Error("The account's keys kept changing. Try again.");
 }

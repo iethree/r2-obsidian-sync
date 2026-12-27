@@ -40,6 +40,19 @@ export const CHECKPOINT_INTERVAL = 500;
 export const ADMIN_SECRET_HEADER = "X-R2OS-Admin-Secret";
 
 /**
+ * Header carrying the management proof that sensitive account requests need
+ * on top of the device token (keyring writes, rotation, device wrap writes,
+ * revocation). See `managementProofMessage`.
+ */
+export const MANAGEMENT_PROOF_HEADER = "X-R2OS-Management";
+
+/**
+ * How far a management proof's timestamp may be from the server's clock,
+ * either way. Proofs are also single-use, by nonce.
+ */
+export const MANAGEMENT_PROOF_MAX_SKEW_MS = 5 * 60 * 1000;
+
+/**
  * WebSocket subprotocol of `GET /v1/vaults/:v/ws`. The server echoes it in
  * `Sec-WebSocket-Protocol`.
  */

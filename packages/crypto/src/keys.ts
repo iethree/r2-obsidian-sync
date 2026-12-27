@@ -4,6 +4,8 @@
  *   passphrase --Argon2id--> KEK_pw ------\
  *   recovery key --HKDF----> KEK_rec ------+-- wrap --> MK (32 B random)
  *   device X-Wing key --encaps/HKDF--> KEK_dev /          |
+ *                                                         +-- HKDF --> k_registry (seals the device registry)
+ *                                                         +-- HKDF --> k_mgmt (authorises management requests)
  *                                                         +-- wrap --> VK (32 B random, one per vault)
  *                                                                        |
  *                                                     HKDF-SHA256(VK, info)
@@ -16,6 +18,7 @@
  */
 
 import { hkdf } from "@noble/hashes/hkdf.js";
+import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base32Decode, base32Encode } from "./base32.ts";
 import {
@@ -53,6 +56,8 @@ export const HKDF_INFO = Object.freeze({
   meta: "r2os/v1/vault/k_meta",
   id: "r2os/v1/vault/k_id",
   vaultKeyCommitment: "r2os/v1/vk-commit",
+  deviceRegistry: "r2os/v1/device-registry",
+  management: "r2os/v1/management",
 });
 
 /** HKDF-SHA256 with an empty salt and a 32-byte output. */
@@ -350,6 +355,65 @@ export function unwrapVaultKey(
 export function vaultKeyCommitment(vk: Uint8Array): Uint8Array<ArrayBuffer> {
   assertLength(vk, KEY_LENGTH, "vault key");
   return hkdfSha256(vk, HKDF_INFO.vaultKeyCommitment);
+}
+
+// ---------------------------------------------------------- device registry
+
+const REGISTRY_CTX = { vaultId: "", type: "device-registry", id: "" } as const;
+
+/**
+ * Seals the device registry (the list of devices allowed to hold a wrap of
+ * MK) under HKDF(MK, "r2os/v1/device-registry"). Only an MK holder can make
+ * or change it, so the server cannot add a recipient to it.
+ */
+export function sealDeviceRegistry(
+  mk: Uint8Array,
+  plaintext: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  assertLength(mk, KEY_LENGTH, "master key");
+  const key = hkdfSha256(mk, HKDF_INFO.deviceRegistry);
+  try {
+    return seal(key, plaintext, REGISTRY_CTX);
+  } finally {
+    wipe(key);
+  }
+}
+
+/** Throws {@link DecryptionError} if the registry was not sealed under `mk`. */
+export function openDeviceRegistry(
+  mk: Uint8Array,
+  envelope: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  assertLength(mk, KEY_LENGTH, "master key");
+  const key = hkdfSha256(mk, HKDF_INFO.deviceRegistry);
+  try {
+    return open(key, envelope, REGISTRY_CTX);
+  } finally {
+    wipe(key);
+  }
+}
+
+// --------------------------------------------------------------- management
+
+/**
+ * The management key: HKDF(MK, "r2os/v1/management"). The Worker stores it
+ * and accepts sensitive account requests (keyring writes, rotation, device
+ * wrap writes, revocation) only with an HMAC under it, so a stolen device
+ * token alone cannot make them. HKDF is one-way, so the stored key reveals
+ * nothing about MK. It changes when MK is rotated.
+ */
+export function deriveManagementKey(mk: Uint8Array): Uint8Array<ArrayBuffer> {
+  assertLength(mk, KEY_LENGTH, "master key");
+  return hkdfSha256(mk, HKDF_INFO.management);
+}
+
+/** HMAC-SHA256 of a management request's canonical text under the key. */
+export function managementMac(
+  managementKey: Uint8Array,
+  message: string,
+): Uint8Array {
+  assertLength(managementKey, KEY_LENGTH, "management key");
+  return hmac(sha256, managementKey, utf8Encode(message));
 }
 
 // ------------------------------------------------------------------ subkeys

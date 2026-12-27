@@ -22,7 +22,11 @@ import {
 } from "@privatesync/protocol";
 import { handleRequest } from "./app.ts";
 import { MAX_R2_HEADS } from "./vault-routes.ts";
-import { vaultRecord } from "./fixtures.test-helpers.ts";
+import { keyring, vaultRecord } from "./fixtures.test-helpers.ts";
+import {
+  MANAGEMENT_KEY,
+  managementRequest,
+} from "./management.test-helpers.ts";
 import { MemoryBucket } from "./memory-bucket.test-helpers.ts";
 import { testServices, type TestServices } from "./services.test-helpers.ts";
 import { FakeClock } from "./sqlite.test-helpers.ts";
@@ -200,7 +204,14 @@ describe("access", () => {
   });
 
   test("a revoked device loses access", async () => {
-    await services.account.deleteDevice(deviceId);
+    await services.account.putKeyring(
+      { expectedVersion: 0, keyring: keyring(), managementKey: MANAGEMENT_KEY },
+      managementRequest(clock, "PUT", "/v1/keyring"),
+    );
+    await services.account.deleteDevice(
+      deviceId,
+      managementRequest(clock, "DELETE", "/v1/devices/x"),
+    );
     await expectError(
       await call("GET", routes.commits(VAULT)),
       401,

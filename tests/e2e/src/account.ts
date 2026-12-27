@@ -2,7 +2,8 @@
 // it, with the plugin's own code (apps/plugin/src/account.ts and devices.ts)
 // over the Worker's real routes: enrolment with the admin secret, the
 // passphrase keyring, each device's X-Wing wrap of MK, authenticated pairing,
-// and the vault registry with wrapped vault keys and encrypted names.
+// the device registry and management proofs, and the vault registry with
+// wrapped vault keys and encrypted names.
 
 import {
   deriveVaultSubkeys,
@@ -25,6 +26,7 @@ import {
   registerDeviceKey,
   unlockWithDeviceKey,
 } from "../../../apps/plugin/src/devices.ts";
+import { MemoryRegistryTracker } from "../../../apps/plugin/src/registry.ts";
 import { ADMIN_SECRET, BASE_URL, type InProcessWorker } from "./worker.ts";
 
 export { AccountClient };
@@ -48,6 +50,8 @@ export interface EnrolledDevice {
   seed: Uint8Array;
   mk: Uint8Array;
   client: AccountClient;
+  /** The highest device registry version it has seen (its data.json). */
+  tracker: MemoryRegistryTracker;
 }
 
 /**
@@ -68,11 +72,20 @@ export async function createAccount(
     passphrase,
     newKdfParams(TEST_KDF_COST),
   );
-  const seed = await registerDeviceKey(client, deviceId, mk);
+  const tracker = new MemoryRegistryTracker();
+  const seed = await registerDeviceKey(client, deviceId, mk, null, tracker);
   // Unlock again from the stored wrap, as the device does on its next start.
   const unlocked = await unlockWithDeviceKey(client, deviceId, seed);
   if (!unlocked) throw new Error("the device wrap was not stored");
-  return { deviceId, deviceToken, seed, mk: unlocked, client, recoveryKey };
+  return {
+    deviceId,
+    deviceToken,
+    seed,
+    mk: unlocked,
+    client,
+    recoveryKey,
+    tracker,
+  };
 }
 
 /**
@@ -97,6 +110,7 @@ export async function pairDevice(
     offer,
     existing.deviceId,
     existing.mk,
+    existing.tracker,
   );
   if (paired?.deviceId !== enrolment.deviceId) {
     throw new Error("the existing device did not find the new one");
@@ -113,6 +127,7 @@ export async function pairDevice(
     mk,
     client,
     fingerprint: enrolment.fingerprint,
+    tracker: new MemoryRegistryTracker(),
   };
 }
 

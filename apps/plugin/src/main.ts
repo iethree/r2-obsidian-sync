@@ -27,12 +27,25 @@ import {
   checkVaultKey,
   type PreparedRotation,
   registerDeviceKey,
+  revokeDevice as revokeAccountDevice,
   type RotationResult,
   type UnlockSource,
   unlockWithDeviceKey,
   UnverifiedUnlockError,
   VaultKeyMismatchError,
 } from "./devices.ts";
+import type { DeviceInfo } from "@privatesync/protocol";
+import {
+  createRegistry,
+  RegistryMissingError,
+  RegistryRollbackError,
+  type RegistryStatus,
+  registryStatus,
+  type RegistryTracker,
+  RegistryUnreadableError,
+  ServerOutdatedError,
+  UntrustedDevicesError,
+} from "./registry.ts";
 import {
   AccountClient,
   headSocketUrl,
@@ -67,6 +80,7 @@ import {
   registerHistoryCommands,
 } from "./ui/history-modal.ts";
 import { retentionSection } from "./ui/retention-section.ts";
+import { ConfirmDevicesModal } from "./ui/confirm-devices-modal.ts";
 import { SetupModal } from "./ui/setup-modal.ts";
 import { devicesSection } from "./ui/devices-section.ts";
 import { UnlockModal } from "./ui/unlock-modal.ts";
@@ -98,6 +112,8 @@ export default class PrivateSyncPlugin extends Plugin {
   private isExcluded: (path: string) => boolean = () => true;
   private readonly sections: SettingsSection[] = [];
   private restartTimer: number | null = null;
+  /** The device registry was checked since the last unlock. */
+  private registryChecked = false;
   private readonly progressNotices = new ProgressNotices({
     show: (message, ms) => new Notice(message, ms),
     // Obsidian mobile shows no status bar.
@@ -253,6 +269,21 @@ export default class PrivateSyncPlugin extends Plugin {
   /** Whether "remember unlock" is on and this device can do it. */
   get remembersUnlock(): boolean {
     return this.settings.rememberUnlock && this.deviceKeyStore.available;
+  }
+
+  /**
+   * The highest device registry version this device has seen, kept in
+   * data.json, so a server that serves an older registry is caught.
+   */
+  get registryTracker(): RegistryTracker {
+    return {
+      highest: () => this.settings.deviceRegistryVersion,
+      record: async (version) => {
+        if (version <= this.settings.deviceRegistryVersion) return;
+        this.settings.deviceRegistryVersion = version;
+        await this.saveSettings();
+      },
+    };
   }
 
   /** A copy of the master key while unlocked, for pairing a new device. */
@@ -537,7 +568,78 @@ export default class PrivateSyncPlugin extends Plugin {
       this.mk?.fill(0);
       this.mk = mk.slice();
     }
-    return source === "trusted" ? this.rememberDeviceKey(mk) : true;
+    const registered =
+      source === "trusted" ? await this.rememberDeviceKey(mk) : true;
+    // The vault key checked out, so MK is genuine: compare the server's
+    // devices with the registry, or ask the user to confirm them once.
+    if (!this.registryChecked) {
+      this.registryChecked = true;
+      void this.checkDeviceRegistry();
+    }
+    return registered;
+  }
+
+  /**
+   * After an unlock: warns if the server lists devices the registry does not
+   * authorise, or served an older registry, and opens the confirmation of
+   * the account's devices if it has no registry yet.
+   */
+  private async checkDeviceRegistry(): Promise<void> {
+    try {
+      const status = await this.deviceRegistryStatus();
+      if (!status) return;
+      if (status.kind === "outdated") {
+        new Notice(new ServerOutdatedError().message, 15_000);
+      } else if (status.kind === "missing") {
+        const others = status.devices.filter(
+          (d) => d.deviceId !== this.settings.deviceId,
+        );
+        // Only this device (or none) has a wrap: nothing to ask about.
+        if (others.length === 0) await this.confirmDevices(status.devices, []);
+        else new ConfirmDevicesModal(this.app, this, status.devices).open();
+      } else if (status.untrusted.length > 0) {
+        new Notice(new UntrustedDevicesError(status.untrusted).message, 0);
+      }
+    } catch (e) {
+      if (
+        e instanceof RegistryRollbackError ||
+        e instanceof RegistryUnreadableError
+      ) {
+        new Notice(e.message, 0);
+      } else {
+        console.warn("privatesync: could not check the device registry", e);
+      }
+    }
+  }
+
+  /** The device registry compared with the server's devices; `null` while locked. */
+  async deviceRegistryStatus(): Promise<RegistryStatus | null> {
+    const mk = this.mk;
+    if (!mk) return null;
+    return registryStatus(this.accountClient(), mk, this.registryTracker);
+  }
+
+  /**
+   * Stores the registry of an account that has none, with the devices the
+   * user confirmed, and revokes the ones they did not. Then registers this
+   * device's key, now that the registry can list it.
+   */
+  async confirmDevices(
+    confirmed: readonly DeviceInfo[],
+    rejected: readonly DeviceInfo[],
+  ): Promise<void> {
+    const mk = this.mk;
+    if (!mk) throw new Error("Unlock sync on this device first.");
+    const client = this.accountClient();
+    await createRegistry(client, mk, this.registryTracker, confirmed);
+    for (const d of rejected) {
+      await revokeAccountDevice(client, mk, d.deviceId, this.registryTracker);
+    }
+    if (rejected.length > 0) {
+      this.settings.rotationPending = true;
+      await this.saveSettings();
+    }
+    await this.rememberDeviceKey(mk);
   }
 
   /**
@@ -561,10 +663,18 @@ export default class PrivateSyncPlugin extends Plugin {
         this.settings.deviceId,
         mk,
         seed,
+        this.registryTracker,
       );
       return true;
     } catch (e) {
-      console.warn("privatesync: could not register this device's key", e);
+      // Until the account's devices are confirmed (or the server is
+      // updated), the key cannot be registered; checkDeviceRegistry says so.
+      if (
+        !(e instanceof RegistryMissingError) &&
+        !(e instanceof ServerOutdatedError)
+      ) {
+        console.warn("privatesync: could not register this device's key", e);
+      }
       return false;
     } finally {
       seed?.fill(0);
@@ -598,6 +708,7 @@ export default class PrivateSyncPlugin extends Plugin {
     this.stopSession();
     this.mk?.fill(0);
     this.mk = null;
+    this.registryChecked = false;
     const store = this.deviceKeyStore;
     await store.clear();
     await store.clearLegacyMasterKey();
@@ -615,6 +726,7 @@ export default class PrivateSyncPlugin extends Plugin {
       vaultName: "",
       wrappedVK: "",
       rotationPending: false,
+      deviceRegistryVersion: 0,
     });
     this.conflicts = [];
     await this.saveSettings();
@@ -633,11 +745,19 @@ export default class PrivateSyncPlugin extends Plugin {
   // ------------------------------------------------------ devices
 
   /**
-   * Revokes another device: deletes its token and wrap at once. The master
+   * Revokes another device: removes it from the device registry, then
+   * deletes its token and wrap. Needs MK, so only while unlocked. The master
    * key still needs rotating; until that succeeds, Settings > Devices warns.
    */
   async revokeDevice(deviceId: string): Promise<void> {
-    await this.accountClient().deleteDevice(deviceId);
+    const mk = this.mk;
+    if (!mk) throw new Error("Unlock sync on this device first.");
+    await revokeAccountDevice(
+      this.accountClient(),
+      mk,
+      deviceId,
+      this.registryTracker,
+    );
     this.settings.rotationPending = true;
     await this.saveSettings();
   }

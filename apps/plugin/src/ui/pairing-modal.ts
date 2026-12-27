@@ -57,7 +57,13 @@ export class PairingModal extends Modal {
       const deadline = Date.now() + PAIRING_WAIT_MS;
       const paired = await poll(
         () =>
-          completePairing(client, offer!, this.plugin.settings.deviceId, mk),
+          completePairing(
+            client,
+            offer!,
+            this.plugin.settings.deviceId,
+            mk,
+            this.plugin.registryTracker,
+          ),
         {
           intervalMs: PAIRING_POLL_MS,
           deadline,

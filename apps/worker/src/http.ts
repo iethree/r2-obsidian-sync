@@ -55,12 +55,31 @@ export async function readJson<S extends z.ZodType>(
   schema: S,
   maxBytes = MAX_JSON_BODY_BYTES,
 ): Promise<z.output<S>> {
+  return parseJson(await readText(request, maxBytes), schema);
+}
+
+/** Reads the request body as text. Throws a 413 {@link HttpError} if it is over `maxBytes`. */
+export async function readText(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<string> {
   const declared = Number(request.headers.get("Content-Length") ?? 0);
   if (declared > maxBytes) throw tooLarge(maxBytes);
   const text = await request.text();
   if (new TextEncoder().encode(text).length > maxBytes) {
     throw tooLarge(maxBytes);
   }
+  return text;
+}
+
+/**
+ * Parses `text` as JSON and validates it against `schema`. Throws a 400
+ * {@link HttpError} if it is not JSON or does not match.
+ */
+export function parseJson<S extends z.ZodType>(
+  text: string,
+  schema: S,
+): z.output<S> {
   let value: unknown;
   try {
     value = JSON.parse(text);

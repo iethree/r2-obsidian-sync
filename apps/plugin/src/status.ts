@@ -109,6 +109,20 @@ export function describeProblem(error: unknown): Problem {
         message: "the server rejected this device's token (revoked?)",
       };
     }
+    if (
+      error.status === 403 &&
+      /^(management_|invalid_management_proof$)/.test(error.code)
+    ) {
+      // The token is fine; the server refused the management proof. Its
+      // message says what to do (update the plugin, check the clock...).
+      const prefix = `${error.status} ${error.code}: `;
+      return {
+        kind: "error",
+        message: error.message.startsWith(prefix)
+          ? error.message.slice(prefix.length)
+          : error.message,
+      };
+    }
     if ([502, 503, 504].includes(error.status)) {
       return {
         kind: "offline",

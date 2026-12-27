@@ -95,6 +95,17 @@ describe("describeProblem", () => {
     expect(describeProblem(new ApiError(503, "x", "")).kind).toBe("offline");
   });
 
+  test("a refused management proof shows the server's advice, not a revocation", () => {
+    expect(
+      describeProblem(
+        new ApiError(403, "management_proof_required", "Update the plugin."),
+      ),
+    ).toEqual({ kind: "error", message: "Update the plugin." });
+    expect(
+      describeProblem(new ApiError(403, "invalid_management_proof", "no")),
+    ).toEqual({ kind: "error", message: "no" });
+  });
+
   test("everything else is an error", () => {
     expect(describeProblem(new ApiError(401, "unauthorized", ""))).toEqual({
       kind: "error",

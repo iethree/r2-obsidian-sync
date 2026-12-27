@@ -28,6 +28,12 @@ export interface PluginSettings {
    * from the device's wrap must give a vault key that matches (devices.ts).
    */
   vaultKeyCommitments: Record<string, string>;
+  /**
+   * The highest device registry version this device has seen (registry.ts).
+   * Not secret. A registry from the server with a lower version is a
+   * rollback, and is refused.
+   */
+  deviceRegistryVersion: number;
   /** Remember the unlock in Obsidian's secret storage, where available. */
   rememberUnlock: boolean;
   /**
@@ -63,6 +69,7 @@ export const DEFAULT_SETTINGS: Readonly<PluginSettings> = Object.freeze({
   vaultName: "",
   wrappedVK: "",
   vaultKeyCommitments: Object.freeze({}) as Record<string, string>,
+  deviceRegistryVersion: 0,
   rememberUnlock: true,
   rotationPending: false,
   debounceQuietMs: DEFAULT_DEBOUNCE.quietMs,
@@ -144,6 +151,11 @@ export function loadSettings(data: unknown): PluginSettings {
     RETENTION_DAYS_LIMITS,
     DEFAULT_SETTINGS.retentionDays,
   );
+  out.deviceRegistryVersion =
+    Number.isSafeInteger(out.deviceRegistryVersion) &&
+    out.deviceRegistryVersion > 0
+      ? out.deviceRegistryVersion
+      : 0;
   return out;
 }
 

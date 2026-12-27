@@ -1,7 +1,10 @@
 // CORS for the origins Obsidian's web views use (§5.2). Obsidian's
 // `requestUrl` is not subject to CORS, but `fetch` and the WebSocket are.
 
-import { ADMIN_SECRET_HEADER } from "@privatesync/protocol";
+import {
+  ADMIN_SECRET_HEADER,
+  MANAGEMENT_PROOF_HEADER,
+} from "@privatesync/protocol";
 import { errorResponse } from "./http.ts";
 
 /** Desktop (Electron), iOS (Capacitor) and Android (Capacitor). */
@@ -12,7 +15,7 @@ export const ALLOWED_ORIGINS: ReadonlySet<string> = new Set([
 ]);
 
 const ALLOW_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
-const ALLOW_HEADERS = `Authorization, Content-Type, ${ADMIN_SECRET_HEADER}`;
+const ALLOW_HEADERS = `Authorization, Content-Type, ${ADMIN_SECRET_HEADER}, ${MANAGEMENT_PROOF_HEADER}`;
 const MAX_AGE_SECONDS = "86400";
 
 /** True if `request` is a CORS preflight. */

@@ -12,6 +12,15 @@
 // - Rotation, after a revocation: a new MK, then the keyring, every device
 //   wrap and every vault's wrappedVK are replaced in one request. Vault keys
 //   stay the same, so no data is re-encrypted.
+// - The device registry (registry.ts) lists the keys the account's devices
+//   authorised. Every wrap of MK to another device's key goes to a key in
+//   it, never to one only the server vouches for: pairing adds the new
+//   device (after checking its proof), revocation removes it, a device that
+//   registers a new key of its own replaces its entry, and a rotation wraps
+//   to the registry's keys and refuses a server list that has more.
+// - Writes of keys and devices carry a management proof made with
+//   HKDF(MK, "r2os/v1/management"), so a stolen device token cannot make
+//   them.
 // - The server could forge a device wrap of some other MK, since it knows the
 //   public key. So a device that unlocks from its wrap checks the vault key
 //   it gets against a commitment it stored when it got that key from a
@@ -19,6 +28,7 @@
 
 import {
   DecryptionError,
+  deriveManagementKey,
   derivePairingKey,
   formatPairingCode,
   formatRecoveryKey,
@@ -48,11 +58,15 @@ import {
   base64UrlToBytes,
   bytesToBase64Url,
   type DeviceInfo,
+  type DeviceRegistry,
   type EnrollResponse,
+  FORMAT_VERSION,
+  type Keyring,
   type RotateKeyringRequest,
 } from "@privatesync/protocol";
 import {
   AccountClient,
+  isStaleManagementKey,
   NoAccountError,
   openVaultKey,
   WrongPassphraseError,
@@ -63,27 +77,56 @@ import {
   encodeDeviceWrap,
   encodeKeyring,
 } from "./keyring.ts";
+import {
+  authorise,
+  deauthorise,
+  MemoryRegistryTracker,
+  openRegistry,
+  RegistryMissingError,
+  type RegistryTracker,
+  sealRegistry,
+  untrustedDevices,
+  UntrustedDevicesError,
+  updateRegistry,
+} from "./registry.ts";
 import type { HttpTransport } from "./sync/http-api.ts";
 
 // --------------------------------------------------------------- device key
 
 /**
- * Wraps MK to this device's X-Wing key and stores the wrap. Uses `seed` if
- * given, otherwise makes a new key pair. Returns the seed, for the caller to
- * keep in secret storage.
+ * Wraps MK to this device's X-Wing key and stores the wrap, after
+ * authorising the key in the device registry (replacing an older key of
+ * this device). Uses `seed` if given, otherwise makes a new key pair.
+ * Returns the seed, for the caller to keep in secret storage. Throws
+ * `RegistryMissingError` if the account's devices are not confirmed yet.
  */
 export async function registerDeviceKey(
   client: AccountClient,
   deviceId: string,
   mk: Uint8Array,
   seed?: Uint8Array | null,
+  tracker: RegistryTracker = new MemoryRegistryTracker(),
 ): Promise<Uint8Array> {
   const pair = seed
     ? { seed, publicKey: xwingPublicKey(seed) }
     : generateDeviceKeyPair();
-  await client.putDevice(
-    encodeDeviceWrap(wrapMasterKeyForDevice(mk, deviceId, pair.publicKey)),
+  // The registry first: a wrap the registry does not list would make the
+  // next rotation refuse the server's device list.
+  await updateRegistry(
+    client,
+    mk,
+    tracker,
+    authorise(deviceId, pair.publicKey),
   );
+  const managementKey = deriveManagementKey(mk);
+  try {
+    await client.putDevice(
+      encodeDeviceWrap(wrapMasterKeyForDevice(mk, deviceId, pair.publicKey)),
+      managementKey,
+    );
+  } finally {
+    managementKey.fill(0);
+  }
   return pair.seed;
 }
 
@@ -260,15 +303,17 @@ function findPairingDevice(
 
 /**
  * One poll of the existing device's side: if the new device has enrolled
- * with the offer's code, checks that `mk` is current, wraps it to the new
- * device's key with a proof, and stores the wrap. Returns the paired device,
- * or `null` if it has not enrolled yet.
+ * with the offer's code, checks that `mk` is current, authorises the new
+ * device's key in the device registry, wraps MK to it with a proof, and
+ * stores the wrap. Returns the paired device, or `null` if it has not
+ * enrolled yet.
  */
 export async function completePairing(
   client: AccountClient,
   offer: PairingOffer,
   myDeviceId: string,
   mk: Uint8Array,
+  tracker: RegistryTracker = new MemoryRegistryTracker(),
 ): Promise<PairedDevice | null> {
   const found = findPairingDevice(
     await client.listDevices(),
@@ -286,10 +331,22 @@ export async function completePairing(
       throw e;
     }
   }
-  const wrap = wrapMasterKeyForDevice(mk, found.deviceId, found.publicKey);
-  await client.putDevice(
-    encodeDeviceWrap(wrap, pairingWrapProof(offer.key, wrap)),
+  await updateRegistry(
+    client,
+    mk,
+    tracker,
+    authorise(found.deviceId, found.publicKey),
   );
+  const wrap = wrapMasterKeyForDevice(mk, found.deviceId, found.publicKey);
+  const managementKey = deriveManagementKey(mk);
+  try {
+    await client.putDevice(
+      encodeDeviceWrap(wrap, pairingWrapProof(offer.key, wrap)),
+      managementKey,
+    );
+  } finally {
+    managementKey.fill(0);
+  }
   return {
     deviceId: found.deviceId,
     fingerprint: pairingFingerprint(found.publicKey),
@@ -375,6 +432,29 @@ export async function receivePairedKey(
   }
 }
 
+// --------------------------------------------------------------- revocation
+
+/**
+ * Revokes a device: removes it from the device registry, then deletes its
+ * token, wrap and pairing codes on the server. The registry goes first, so
+ * that if the deletion fails the device is at worst listed as untrusted,
+ * never wrapped to. MK still needs rotating afterwards.
+ */
+export async function revokeDevice(
+  client: AccountClient,
+  mk: Uint8Array,
+  deviceId: string,
+  tracker: RegistryTracker = new MemoryRegistryTracker(),
+): Promise<void> {
+  await updateRegistry(client, mk, tracker, deauthorise(deviceId));
+  const managementKey = deriveManagementKey(mk);
+  try {
+    await client.deleteDevice(deviceId, managementKey);
+  } finally {
+    managementKey.fill(0);
+  }
+}
+
 // ----------------------------------------------------------------- rotation
 
 /** What happens to the recovery key when MK is rotated. */
@@ -427,6 +507,8 @@ export interface RotationResult {
   vaults: { vaultId: string; wrappedVK: string }[];
   /** How many device wraps were rewrapped. */
   devices: number;
+  /** The device registry's new version. */
+  registryVersion: number;
   /**
    * Vaults whose key did not open with the old MK, so they were left as they
    * were (they did not open before either).
@@ -451,14 +533,22 @@ const ROTATION_ATTEMPTS = 4;
  * makes a new MK and builds the new keyring. Nothing is sent until
  * {@link PreparedRotation.commit}, so a new recovery key can be shown and
  * confirmed first. Throws {@link WrongPassphraseError},
- * {@link WrongRecoveryKeyError} or {@link NoAccountError}.
+ * {@link WrongRecoveryKeyError}, {@link NoAccountError}, or
+ * `RegistryMissingError` if the account's devices are not confirmed yet.
+ *
+ * The new MK is wrapped only to the keys in the device registry. `commit`
+ * throws `UntrustedDevicesError`, and sends nothing, if the server lists a
+ * wrapped device the registry does not authorise.
  */
 export async function prepareRotation(
   client: AccountClient,
   passphrase: string,
   recovery: RecoveryChoice,
+  tracker: RegistryTracker = new MemoryRegistryTracker(),
 ): Promise<PreparedRotation> {
-  const { version, keyring } = await client.getKeyring();
+  const read = await client.getKeyring();
+  let { version } = read;
+  const { keyring } = read;
   if (!keyring) throw new NoAccountError();
   const decoded = decodeKeyring(keyring);
   const newMk = generateMasterKey();
@@ -479,6 +569,11 @@ export async function prepareRotation(
   let recoveryKey: Uint8Array;
   let newRecoveryKey: string | null = null;
   try {
+    // Fail early on a registry that is missing, was rolled back or does not
+    // open with this MK.
+    if (!openRegistry(keyring, oldMk, tracker)) {
+      throw new RegistryMissingError();
+    }
     if (recovery.kind === "keep") {
       recoveryKey = keptRecoveryKey(
         recovery.recoveryKey,
@@ -499,6 +594,7 @@ export async function prepareRotation(
     wrapMasterKeyWithRecoveryKey(newMk, recoveryKey),
   );
   recoveryKey.fill(0);
+  let current: Keyring = keyring;
 
   let disposed = false;
   const dispose = () => {
@@ -515,15 +611,29 @@ export async function prepareRotation(
     async commit() {
       if (disposed) throw new Error("This rotation was discarded.");
       for (let attempt = 0; attempt < ROTATION_ATTEMPTS; attempt++) {
-        const { request, skippedVaults } = await buildRotation(
+        const { request, skippedVaults, registry } = await buildRotation(
           client,
           version,
+          current,
           newKeyring,
           oldMk,
           newMk,
+          tracker,
         );
-        const result = await client.rotateKeyring(request);
+        const managementKey = deriveManagementKey(oldMk);
+        let result: Awaited<ReturnType<AccountClient["rotateKeyring"]>>;
+        try {
+          result = await client.rotateKeyring(request, managementKey);
+        } catch (e) {
+          // MK was rotated elsewhere, which replaced the management key.
+          if (!isStaleManagementKey(e)) throw e;
+          dispose();
+          throw new KeyringChangedError();
+        } finally {
+          managementKey.fill(0);
+        }
         if (result.ok) {
+          await tracker.record(registry.version);
           const mk = newMk.slice();
           dispose();
           return {
@@ -531,12 +641,21 @@ export async function prepareRotation(
             version: result.version,
             vaults: request.vaults,
             devices: request.devices.length,
+            registryVersion: registry.version,
             skippedVaults,
           };
         }
         if (result.code === "version_mismatch") {
-          dispose();
-          throw new KeyringChangedError();
+          // A pairing or revocation changes only the registry; the rotation
+          // goes on with the new one. Anything else (a new passphrase, a
+          // rotation elsewhere) ends it.
+          const now = await client.getKeyring();
+          if (!now.keyring || !sameSecrets(now.keyring, current)) {
+            dispose();
+            throw new KeyringChangedError();
+          }
+          version = now.version;
+          current = now.keyring;
         }
         // devices_mismatch or vaults_mismatch: re-read and try again.
       }
@@ -576,29 +695,64 @@ function keptRecoveryKey(
   return key;
 }
 
-/** Reads the devices and vaults and rewraps each under the new MK. */
+/** True if two keyrings hold the same passphrase and recovery wraps. */
+function sameSecrets(a: Keyring, b: Keyring): boolean {
+  return (
+    a.wrappedMK === b.wrappedMK &&
+    a.recoveryWrappedMK === b.recoveryWrappedMK &&
+    JSON.stringify(a.kdf) === JSON.stringify(b.kdf)
+  );
+}
+
+/**
+ * Reads the devices and vaults and rewraps each under the new MK. Device
+ * wraps go to the registry's keys, for the registry devices the server says
+ * have a wrap (the server requires exactly those). The registry is re-sealed
+ * under the new MK with its version one higher.
+ */
 async function buildRotation(
   client: AccountClient,
   version: number,
-  keyring: RotateKeyringRequest["keyring"],
+  current: Keyring,
+  newKeyring: Keyring,
   oldMk: Uint8Array,
   newMk: Uint8Array,
-): Promise<{ request: RotateKeyringRequest; skippedVaults: string[] }> {
+  tracker: RegistryTracker,
+): Promise<{
+  request: RotateKeyringRequest;
+  skippedVaults: string[];
+  registry: DeviceRegistry;
+}> {
+  const registry = openRegistry(current, oldMk, tracker);
+  if (!registry) throw new RegistryMissingError();
   const [devices, records] = await Promise.all([
     client.listDevices(),
     client.listVaults(),
   ]);
-  const wraps = devices
-    .filter((d) => d.hasWrap && d.xwingPublicKey)
+  const untrusted = untrustedDevices(devices, registry);
+  if (untrusted.length > 0) throw new UntrustedDevicesError(untrusted);
+  const wrapped = new Set(
+    devices.filter((d) => d.hasWrap).map((d) => d.deviceId),
+  );
+  const wraps = registry.devices
+    .filter((d) => wrapped.has(d.deviceId))
     .map((d) =>
       encodeDeviceWrap(
         wrapMasterKeyForDevice(
           newMk,
           d.deviceId,
-          base64UrlToBytes(d.xwingPublicKey!),
+          base64UrlToBytes(d.xwingPublicKey),
         ),
       ),
     );
+  const nextRegistry: DeviceRegistry = {
+    v: FORMAT_VERSION,
+    version: registry.version + 1,
+    devices: registry.devices,
+  };
+  const newManagementKey = deriveManagementKey(newMk);
+  const managementKey = bytesToBase64Url(newManagementKey);
+  newManagementKey.fill(0);
   const skippedVaults: string[] = [];
   const vaults = records.map((record) => {
     let vk: Uint8Array;
@@ -614,7 +768,17 @@ async function buildRotation(
     return { vaultId: record.vaultId, wrappedVK };
   });
   return {
-    request: { expectedVersion: version, keyring, devices: wraps, vaults },
+    request: {
+      expectedVersion: version,
+      keyring: {
+        ...newKeyring,
+        deviceRegistry: sealRegistry(newMk, nextRegistry),
+      },
+      managementKey,
+      devices: wraps,
+      vaults,
+    },
     skippedVaults,
+    registry: nextRegistry,
   };
 }

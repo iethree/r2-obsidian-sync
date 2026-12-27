@@ -139,10 +139,32 @@ describe("account", () => {
   test("creating over an existing account fails", async () => {
     const a = await enrolledClient();
     await createAccount(a, "first passphrase", cheap());
+    const stored = server.keyring;
     await expect(
       createAccount(a, "second passphrase", cheap()),
     ).rejects.toBeInstanceOf(AccountExistsError);
-    expect(server.keyring.version).toBe(1);
+    expect(server.keyring).toEqual(stored);
+    // Two devices racing: the loser's write is signed with a key the server
+    // does not hold, and is refused the same way.
+    server.keyring = { version: 0, keyring: null };
+    await expect(
+      createAccount(
+        new AccountClient(
+          FAKE_SERVER_URL,
+          async (req) => {
+            if (req.method === "GET") {
+              const res = await server.transport(req);
+              server.keyring = stored;
+              return res;
+            }
+            return server.transport(req);
+          },
+          [...server.tokens.keys()][0]!,
+        ),
+        "second passphrase",
+        cheap(),
+      ),
+    ).rejects.toBeInstanceOf(AccountExistsError);
   });
 
   test("unlocking with no account is NoAccountError", async () => {

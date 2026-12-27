@@ -64,7 +64,8 @@ export function decodeKeyring(keyring: unknown): DecodedKeyring {
 
 /**
  * The keyring with its passphrase entry (KDF parameters and wrappedMK)
- * replaced. Every other field, the recovery wrap included, is kept as it is.
+ * replaced. Every other field, the recovery wrap and the device registry
+ * included, is kept as it is.
  * Throws if the result fails the schema.
  */
 export function replacePassphraseWrap(

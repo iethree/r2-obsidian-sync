@@ -32,6 +32,7 @@ runtime only connect those modules to Obsidian.
 | `account.ts`          | Enrolment, creating and unlocking the account, the vault registry (§6.1)        |
 | `keyring.ts`          | Converts the keyring and device wraps between crypto's bytes and protocol JSON  |
 | `devices.ts`          | Device keys, pairing, revocation, MK rotation, the vault key commitment (§3.2)  |
+| `registry.ts`         | The device registry: authorised device keys, rollback checks, migration (§3.2)  |
 | `recovery.ts`         | Unlocking with the recovery key, then the forced passphrase reset (§3.2)        |
 | `vault-adapter.ts`    | The engine's `VaultAdapter` over `app.vault`, `fileManager` and `vault.adapter` |
 | `transport.ts`        | The engine's `HttpTransport` over `requestUrl`                                  |
@@ -88,8 +89,20 @@ runtime only connect those modules to Obsidian.
   HMAC of its own. The new device polls for the wrap, checks that HMAC, and
   unlocks without the passphrase. Both show a fingerprint of the new key.
   Either side gives up after 10 minutes.
-- **Revocation and rotation** (Settings > Devices): "Revoke" deletes the
-  device's token and wrap at once, then opens the rotation dialog. Rotating
+- **Device registry** (`registry.ts`): the device keys the account's devices
+  authorised, sealed under MK in the keyring. Pairing, revocation and a
+  device's own new key update it before the wrap is written; rotation wraps
+  only to its keys and refuses a server device list with more. Settings >
+  Devices flags listed devices it does not authorise. `deviceRegistryVersion`
+  in `data.json` is the highest version seen, to refuse a rolled-back one. An
+  account from before the registry gets one when the first updated device
+  unlocks and the user confirms its devices (`ui/confirm-devices-modal.ts`).
+- **Management proofs**: keyring writes, rotation and device wrap writes and
+  deletes carry an HMAC under HKDF(MK, "r2os/v1/management")
+  (`AccountClient` makes it), so they need MK, not only the device token.
+- **Revocation and rotation** (Settings > Devices, while unlocked): "Revoke"
+  removes the device from the registry, deletes its token and wrap, then
+  opens the rotation dialog. Rotating
   needs the passphrase. The recovery key is either kept (typed in) or replaced
   by a new one, which is shown and confirmed first. `POST /v1/keyring/rotate`
   then replaces the keyring, every remaining device wrap and every vault's

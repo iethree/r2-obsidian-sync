@@ -14,7 +14,9 @@ import { DurableObject } from "cloudflare:workers";
 import {
   AccountService,
   type AccountApi,
+  type DeviceWriteResult,
   type EnrolmentKey,
+  type ManagementRequest,
   type PutKeyringResult,
   type RotateKeyringResult,
 } from "./account.ts";
@@ -53,11 +55,17 @@ export class AccountDO extends DurableObject<Env> implements AccountApi {
   getKeyring(): Promise<GetKeyringResponse> {
     return this.#account.getKeyring();
   }
-  putKeyring(request: PutKeyringRequest): Promise<PutKeyringResult> {
-    return this.#account.putKeyring(request);
+  putKeyring(
+    request: PutKeyringRequest,
+    auth: ManagementRequest,
+  ): Promise<PutKeyringResult> {
+    return this.#account.putKeyring(request, auth);
   }
-  rotateKeyring(request: RotateKeyringRequest): Promise<RotateKeyringResult> {
-    return this.#account.rotateKeyring(request);
+  rotateKeyring(
+    request: RotateKeyringRequest,
+    auth: ManagementRequest,
+  ): Promise<RotateKeyringResult> {
+    return this.#account.rotateKeyring(request, auth);
   }
   listDevices(): Promise<DeviceInfo[]> {
     return this.#account.listDevices();
@@ -65,11 +73,17 @@ export class AccountDO extends DurableObject<Env> implements AccountApi {
   getDeviceWrap(deviceId: string): Promise<DeviceWrap | null> {
     return this.#account.getDeviceWrap(deviceId);
   }
-  putDeviceWrap(wrap: DeviceWrap): Promise<boolean> {
-    return this.#account.putDeviceWrap(wrap);
+  putDeviceWrap(
+    wrap: DeviceWrap,
+    auth: ManagementRequest,
+  ): Promise<DeviceWriteResult> {
+    return this.#account.putDeviceWrap(wrap, auth);
   }
-  deleteDevice(deviceId: string): Promise<boolean> {
-    return this.#account.deleteDevice(deviceId);
+  deleteDevice(
+    deviceId: string,
+    auth: ManagementRequest,
+  ): Promise<DeviceWriteResult> {
+    return this.#account.deleteDevice(deviceId, auth);
   }
   listVaults(): Promise<VaultRecord[]> {
     return this.#account.listVaults();

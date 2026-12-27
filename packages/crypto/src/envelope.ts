@@ -41,7 +41,8 @@ export type ObjectType =
   | "vault-key"
   | "mk-passphrase"
   | "mk-recovery"
-  | "mk-device";
+  | "mk-device"
+  | "device-registry";
 
 export interface AadContext {
   vaultId: string;
