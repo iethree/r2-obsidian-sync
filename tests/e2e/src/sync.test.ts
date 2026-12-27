@@ -20,6 +20,7 @@ import {
   routes,
 } from "@privatesync/protocol";
 import { ApiError } from "../../../apps/plugin/src/sync/api.ts";
+import type { HttpTransport } from "../../../apps/plugin/src/sync/http-api.ts";
 import {
   decodeCheckpoint,
   decodeCommit,
@@ -89,7 +90,11 @@ interface Setup {
 /** Enrols a device by pairing with `existing` and opens the vault. */
 async function addDevice(
   existing: EnrolledDevice,
-  options: { files?: MemoryVault; checkpointInterval?: number } = {},
+  options: {
+    files?: MemoryVault;
+    checkpointInterval?: number;
+    wrapTransport?: (inner: HttpTransport) => HttpTransport;
+  } = {},
 ): Promise<Device> {
   const account = await pairDevice(worker, existing);
   const vault = await openVault(account, VAULT_NAME);
@@ -242,6 +247,56 @@ describe("two devices", () => {
     expect(a.conflicts()).toEqual([]);
     expect(b.vault.snapshot()).toEqual({ "note.md": merged });
     expect(a.vault.snapshot()).toEqual({ "note.md": merged });
+  });
+
+  test("a save during a download is kept, not overwritten (card #24)", async () => {
+    const first = await createAccount(worker, PASSPHRASE);
+    const vault = await createVault(first, VAULT_NAME);
+    const a = await Device.create({ worker, account: first, vault, clock });
+    // b's chunk downloads wait while `gate` is set.
+    let gate: Promise<void> | null = null;
+    let release = () => {};
+    let started = () => {};
+    const downloadStarted = new Promise<void>((r) => (started = r));
+    const b = await addDevice(first, {
+      wrapTransport: (inner) => async (req) => {
+        if (gate && req.method === "GET" && req.url.includes("/chunks/")) {
+          const g = gate;
+          gate = null;
+          started();
+          await g;
+        }
+        return inner(req);
+      },
+    });
+    await a.write("note.md", LINES);
+    await a.sync();
+    await b.sync();
+
+    const fromA = LINES.replace("three", "three (a)");
+    const fromB = LINES.replace("three", "three (b)");
+    await a.write("note.md", fromA);
+    await a.sync();
+
+    gate = new Promise<void>((r) => (release = r));
+    const pulling = b.engine.pull();
+    await downloadStarted;
+    await b.write("note.md", fromB);
+    release();
+    await pulling;
+    await b.sync({ scan: true });
+    await a.sync();
+
+    expect(b.vault.text("note.md")).toBe(fromB);
+    const [conflict, ...rest] = b.conflicts();
+    expect(rest).toEqual([]);
+    expect(conflict).toMatchObject({ kind: "both-modified", path: "note.md" });
+    expect(b.vault.text(copyPathOf(conflict))).toBe(fromA);
+    expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
+    const puts = (await commits({ a, b, vault })).flatMap((c) =>
+      c.changes.flatMap((ch) => (ch.op === "put" ? [ch.sha256] : [])),
+    );
+    expect(puts).toContain(sha256Hex(enc(fromB)));
   });
 
   test("a binary conflict keeps both versions on both devices", async () => {

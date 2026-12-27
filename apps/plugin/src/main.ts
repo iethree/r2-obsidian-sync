@@ -236,6 +236,7 @@ export default class PrivateSyncPlugin extends Plugin {
         get pendingPaths() {
           return session.engine.pendingPaths;
         },
+        syncedSha256: (path) => session.engine.syncedSha256(path),
       },
     };
   }

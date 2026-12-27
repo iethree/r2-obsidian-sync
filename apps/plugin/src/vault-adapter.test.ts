@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { App } from "obsidian";
+import { sha256Hex } from "./sync/codec.ts";
 import { ObsidianVaultAdapter } from "./vault-adapter.ts";
 
 interface FakeFile {
@@ -56,6 +57,17 @@ function fakeApp() {
     ) => {
       calls.push(`modify ${f.path}`);
       put(f.path, bytes(d), o.mtime);
+    },
+    process: async (
+      f: FakeFile,
+      fn: (data: string) => string,
+      o: { mtime?: number } = {},
+    ) => {
+      // Like Obsidian's text read: a BOM does not reach the callback.
+      const out = fn(new TextDecoder().decode(f.data));
+      calls.push(`process ${f.path}`);
+      put(f.path, new TextEncoder().encode(out), o.mtime);
+      return out;
     },
     rename: async (f: FakeFile, to: string) => {
       if (parent(to) && !folders.has(parent(to))) throw new Error("no parent");
@@ -125,6 +137,9 @@ let fake: ReturnType<typeof fakeApp>;
 let includeConfig: boolean;
 let adapter: ObsidianVaultAdapter;
 const text = (s: string) => new TextEncoder().encode(s);
+const hash = (s: string) => sha256Hex(text(s));
+const content = (path: string) =>
+  new TextDecoder().decode(fake.files.get(path)!.data);
 
 beforeEach(() => {
   fake = fakeApp();
@@ -145,27 +160,96 @@ describe("vault files", () => {
     await expect(adapter.read("missing.md")).rejects.toThrow("no file");
   });
 
-  test("write creates parent folders, then modifies in place", async () => {
-    await adapter.write("x/y/z.md", text("one"), { mtime: 42 });
+  test("a conditional write creates parent folders, then modifies text in place", async () => {
+    expect(
+      await adapter.writeIfUnchanged("x/y/z.md", null, text("one"), {
+        mtime: 42,
+      }),
+    ).toEqual({ size: 3, mtime: 42 });
     expect(fake.calls).toEqual(["mkdir x", "mkdir x/y", "create x/y/z.md"]);
-    expect(fake.files.get("x/y/z.md")!.stat.mtime).toBe(42);
-    await adapter.write("x/y/z.md", text("two"));
-    expect(fake.calls.at(-1)).toBe("modify x/y/z.md");
-    expect(new TextDecoder().decode(fake.files.get("x/y/z.md")!.data)).toBe(
-      "two",
-    );
+    expect(
+      await adapter.writeIfUnchanged("x/y/z.md", hash("one"), text("two")),
+    ).toEqual({ size: 3, mtime: expect.any(Number) });
+    expect(fake.calls.at(-1)).toBe("process x/y/z.md");
+    expect(content("x/y/z.md")).toBe("two");
   });
 
-  test("write copies a view's bytes only", async () => {
-    await adapter.write("v.md", text("abcdef").subarray(2, 4));
-    expect(new TextDecoder().decode(fake.files.get("v.md")!.data)).toBe("cd");
+  test("a text write is refused inside vault.process if the file changed", async () => {
+    fake.put("a.md", text("saved by the user"));
+    expect(
+      await adapter.writeIfUnchanged(
+        "a.md",
+        hash("what the engine read"),
+        text("remote"),
+      ),
+    ).toBeNull();
+    expect(content("a.md")).toBe("saved by the user");
+    expect(fake.calls).toEqual([]);
   });
 
-  test("delete goes through fileManager.trashFile; a missing file is fine", async () => {
+  test("a create is refused if a file is there, or appears meanwhile", async () => {
+    fake.put("a.md", text("mine"));
+    expect(await adapter.writeIfUnchanged("a.md", null, text("x"))).toBeNull();
+    expect(
+      await adapter.writeIfUnchanged("b.md", hash("x"), text("x")),
+    ).toBeNull();
+    const create = fake.app.vault.createBinary.bind(fake.app.vault);
+    fake.app.vault.createBinary = (async (p: string, d: ArrayBuffer) => {
+      fake.put(p, text("saved meanwhile"));
+      return create(p, d);
+    }) as typeof create;
+    expect(await adapter.writeIfUnchanged("c.md", null, text("x"))).toBeNull();
+    expect(content("c.md")).toBe("saved meanwhile");
+    expect(content("a.md")).toBe("mine");
+  });
+
+  test("binary data is checked byte for byte, then written with modifyBinary", async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]);
+    fake.put("i.png", png);
+    const next = new Uint8Array([0x89, 0x50, 0xff, 0x00]);
+    expect(
+      await adapter.writeIfUnchanged("i.png", hash("other"), next),
+    ).toBeNull();
+    expect(fake.calls).toEqual([]);
+    expect(
+      await adapter.writeIfUnchanged("i.png", sha256Hex(png), next),
+    ).not.toBeNull();
+    expect(fake.calls).toEqual(["modify i.png"]);
+    expect([...fake.files.get("i.png")!.data]).toEqual([...next]);
+  });
+
+  test("text whose bytes do not survive a text read falls back to the byte check", async () => {
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...text("hello")]);
+    fake.put("bom.md", withBom);
+    expect(
+      await adapter.writeIfUnchanged("bom.md", sha256Hex(withBom), text("hi")),
+    ).not.toBeNull();
+    expect(fake.calls).toEqual(["modify bom.md"]);
+    expect(content("bom.md")).toBe("hi");
+  });
+
+  test("a conditional write copies a view's bytes only", async () => {
+    await adapter.writeIfUnchanged("v.md", null, text("abcdef").subarray(2, 4));
+    expect(content("v.md")).toBe("cd");
+  });
+
+  test("a conditional delete trashes the file only if it is unchanged", async () => {
     fake.put("a.md", text("x"));
-    await adapter.delete("a.md");
-    await adapter.delete("a.md");
+    expect(await adapter.deleteIfUnchanged("a.md", hash("y"))).toBe(false);
+    expect(await adapter.deleteIfUnchanged("missing.md", hash("x"))).toBe(
+      false,
+    );
+    expect(await adapter.deleteIfUnchanged("a.md", hash("x"))).toBe(true);
     expect(fake.calls).toEqual(["trash a.md"]);
+    expect(fake.files.has("a.md")).toBe(false);
+  });
+
+  test("rename refuses to replace a file", async () => {
+    fake.put("a.md", text("a"));
+    fake.put("b.md", text("b"));
+    await expect(adapter.rename("a.md", "b.md")).rejects.toThrow("exists");
+    expect(content("b.md")).toBe("b");
+    expect(fake.calls).toEqual([]);
   });
 
   test("rename uses vault.rename (no link updates) and creates folders", async () => {
@@ -212,14 +296,51 @@ describe("config folder", () => {
     expect(
       new TextDecoder().decode(await adapter.read(".obsidian/app.json")),
     ).toBe("{}");
-    await adapter.write(".obsidian/snippets/a.css", text("b{}"), { mtime: 99 });
+    await adapter.writeIfUnchanged(
+      ".obsidian/snippets/a.css",
+      null,
+      text("b{}"),
+      {
+        mtime: 99,
+      },
+    );
     expect(fake.raw.get(".obsidian/snippets/a.css")!.mtime).toBe(99);
+    expect(
+      await adapter.writeIfUnchanged(
+        ".obsidian/snippets/a.css",
+        null,
+        text("x"),
+      ),
+    ).toBeNull();
+    expect(
+      await adapter.writeIfUnchanged(
+        ".obsidian/app.json",
+        hash('{"a":1}'),
+        text("x"),
+      ),
+    ).toBeNull();
     await adapter.rename(
       ".obsidian/snippets/a.css",
       ".obsidian/snippets/old/a.css",
     );
-    await adapter.delete(".obsidian/snippets/old/a.css");
-    await adapter.delete(".obsidian/none.json");
+    await expect(
+      adapter.rename(".obsidian/app.json", ".obsidian/snippets/old/a.css"),
+    ).rejects.toThrow("exists");
+    expect(
+      await adapter.deleteIfUnchanged(
+        ".obsidian/snippets/old/a.css",
+        hash("x"),
+      ),
+    ).toBe(false);
+    expect(
+      await adapter.deleteIfUnchanged(
+        ".obsidian/snippets/old/a.css",
+        hash("b{}"),
+      ),
+    ).toBe(true);
+    expect(
+      await adapter.deleteIfUnchanged(".obsidian/none.json", hash("")),
+    ).toBe(false);
     expect(fake.calls).toEqual([
       "raw-mkdir .obsidian/snippets",
       "raw-write .obsidian/snippets/a.css",

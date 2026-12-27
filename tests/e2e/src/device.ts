@@ -7,7 +7,10 @@ import {
   SyncEngine,
   type SyncEvent,
 } from "../../../apps/plugin/src/sync/engine.ts";
-import { HttpApiClient } from "../../../apps/plugin/src/sync/http-api.ts";
+import {
+  HttpApiClient,
+  type HttpTransport,
+} from "../../../apps/plugin/src/sync/http-api.ts";
 import { MemoryIndexStore } from "../../../apps/plugin/src/sync/index-store.ts";
 import type { ManualClock } from "../../../apps/plugin/src/sync/testing/manual-clock.ts";
 import { MemoryVault } from "../../../apps/plugin/src/sync/testing/memory-vault.ts";
@@ -24,6 +27,8 @@ export interface DeviceOptions {
   files?: MemoryVault;
   /** Commits between the engine's checkpoints; the engine's default if unset. */
   checkpointInterval?: number;
+  /** Wraps the transport to the Worker, so a test can hold requests. */
+  wrapTransport?: (inner: HttpTransport) => HttpTransport;
 }
 
 export class Device {
@@ -51,7 +56,9 @@ export class Device {
     const api = new HttpApiClient({
       baseUrl: BASE_URL,
       deviceToken: options.account.deviceToken,
-      transport: options.worker.transport(),
+      transport: (options.wrapTransport ?? ((t) => t))(
+        options.worker.transport(),
+      ),
     });
     const engine = await SyncEngine.open({
       vaultId: options.vault.vaultId,

@@ -50,6 +50,10 @@ are imported by relative path, because neither app's package exports them.
 - Rename chains travel as one rename (plus a put for an edit), in both
   directions; a rename chain carries the other device's edit of the old path.
 - A deleted file against a modified one: the modify wins, either way round.
+- A save on one device while it is downloading the other device's edit of the
+  same note (the download is held in the transport) is kept: the local file
+  keeps the save, the other edit becomes a conflict copy, and the save reaches
+  the server.
 - A fresh device starts from the latest checkpoint after GC pruned every commit
   before it, merges with a file it already had, and keeps syncing. The engine
   wrote that checkpoint itself (every 5 commits in this test).

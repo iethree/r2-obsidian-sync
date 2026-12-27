@@ -1,7 +1,15 @@
 // An in-memory VaultAdapter that fires events on every change, like
 // Obsidian's vault does, including for the engine's own writes.
+//
+// `write`, `delete` and `writeText` are the user's actions in tests; the
+// engine uses the conditional `writeIfUnchanged` and `deleteIfUnchanged`.
+// Their check and change happen in one synchronous step, so they are atomic.
 
+import { sha256Hex } from "../codec.ts";
 import type { FileStat, VaultAdapter } from "../types.ts";
+
+/** A change the engine asked for, checked against the file first. */
+export type GuardedOp = "write" | "delete" | "rename";
 
 export type VaultEvent =
   | { type: "change"; path: string }
@@ -19,6 +27,13 @@ export class MemoryVault implements VaultAdapter {
   private readonly files = new Map<string, StoredFile>();
   private readonly listeners = new Set<(event: VaultEvent) => void>();
   private lastMtime = 0;
+  /**
+   * Runs at the start of every conditional write, conditional delete and
+   * rename, just before the vault checks the file and acts. A test can save
+   * here to land an edit at the last possible moment.
+   */
+  beforeGuarded:
+    ((op: GuardedOp, path: string) => void | Promise<void>) | undefined;
 
   constructor(private readonly clock: { now(): number } = Date) {}
 
@@ -47,11 +62,7 @@ export class MemoryVault implements VaultAdapter {
     data: Uint8Array,
     options: { mtime?: number } = {},
   ): Promise<void> {
-    const mtime = options.mtime ?? this.nextMtime();
-    // A later user edit must still get a later mtime than this write.
-    this.lastMtime = Math.max(this.lastMtime, mtime);
-    this.files.set(path, { data: data.slice(), mtime });
-    this.emit({ type: "change", path });
+    this.put(path, data, options.mtime);
   }
 
   async delete(path: string): Promise<void> {
@@ -59,13 +70,51 @@ export class MemoryVault implements VaultAdapter {
     this.emit({ type: "change", path });
   }
 
+  async writeIfUnchanged(
+    path: string,
+    expected: string | null,
+    data: Uint8Array,
+    options: { mtime?: number } = {},
+  ): Promise<FileStat | null> {
+    await this.guard("write", path);
+    if (this.hashOf(path) !== expected) return null;
+    return this.put(path, data, options.mtime);
+  }
+
+  async deleteIfUnchanged(path: string, expected: string): Promise<boolean> {
+    await this.guard("delete", path);
+    if (this.hashOf(path) !== expected) return false;
+    this.files.delete(path);
+    this.emit({ type: "change", path });
+    return true;
+  }
+
   async rename(from: string, to: string): Promise<void> {
+    await this.guard("rename", from);
     const f = this.files.get(from);
     if (!f) throw new Error(`no such file: ${from}`);
     if (this.files.has(to)) throw new Error(`file exists: ${to}`);
     this.files.delete(from);
     this.files.set(to, f);
     this.emit({ type: "rename", from, to });
+  }
+
+  private async guard(op: GuardedOp, path: string): Promise<void> {
+    if (this.beforeGuarded) await this.beforeGuarded(op, path);
+  }
+
+  private hashOf(path: string): string | null {
+    const f = this.files.get(path);
+    return f ? sha256Hex(f.data) : null;
+  }
+
+  private put(path: string, data: Uint8Array, mtime?: number): FileStat {
+    const t = mtime ?? this.nextMtime();
+    // A later user edit must still get a later mtime than this write.
+    this.lastMtime = Math.max(this.lastMtime, t);
+    this.files.set(path, { data: data.slice(), mtime: t });
+    this.emit({ type: "change", path });
+    return { size: data.length, mtime: t };
   }
 
   // --- helpers for tests ------------------------------------------------

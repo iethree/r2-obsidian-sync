@@ -12,8 +12,14 @@ export interface FileStat {
 /**
  * The vault as the engine sees it. Paths are vault-relative with `/`
  * separators, as Obsidian reports them. The Obsidian implementation maps these
- * onto `vault.readBinary`, `vault.createBinary`/`modifyBinary`, `vault.trash`
- * and `fileManager.renameFile` (plan §6.3).
+ * onto `vault.readBinary`, `vault.process`/`createBinary`/`modifyBinary`,
+ * `fileManager.trashFile` and `vault.rename` (plan §6.3).
+ *
+ * The engine decides what to do with a file from a read, then waits (for a
+ * download, say) before it acts, and the user can save in between. So every
+ * write and delete is conditional: it names the SHA-256 the file must still
+ * have, and does nothing if the file changed. See `ObsidianVaultAdapter` for
+ * how close to atomic Obsidian lets the check and the write be.
  */
 export interface VaultAdapter {
   /** Every file in the vault. Folders are not listed. */
@@ -21,14 +27,28 @@ export interface VaultAdapter {
   /** `null` if there is no file at `path`. */
   stat(path: string): Promise<FileStat | null>;
   read(path: string): Promise<Uint8Array>;
-  /** Creates or overwrites the file, creating parent folders as needed. */
-  write(
+  /**
+   * Writes `data` to `path` if the file there still has the SHA-256
+   * `expected` (`null`: if there is no file), creating parent folders as
+   * needed. Returns the stat of the written file, or `null` if the file had
+   * changed and nothing was written.
+   */
+  writeIfUnchanged(
     path: string,
+    expected: string | null,
     data: Uint8Array,
     options?: { mtime?: number },
-  ): Promise<void>;
-  delete(path: string): Promise<void>;
-  /** Moves a file. `to` does not exist. Creates parent folders as needed. */
+  ): Promise<FileStat | null>;
+  /**
+   * Deletes `path` if the file there still has the SHA-256 `expected`.
+   * Returns false if it had changed (or was gone) and nothing was deleted.
+   */
+  deleteIfUnchanged(path: string, expected: string): Promise<boolean>;
+  /**
+   * Moves a file, creating parent folders as needed. Throws, moving nothing,
+   * if `to` exists. The content moves as it is, so a save just before the
+   * move is not lost; the caller hashes `to` afterwards.
+   */
   rename(from: string, to: string): Promise<void>;
 }
 

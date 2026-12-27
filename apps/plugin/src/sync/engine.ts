@@ -53,6 +53,7 @@ import {
 import {
   type Clock,
   type FileRecord,
+  type FileStat,
   type IndexStore,
   type PendingChanges,
   type Rename,
@@ -158,6 +159,27 @@ interface PlannedChange {
 /** Device name used in conflict copies made from a checkpoint. */
 const CHECKPOINT_DEVICE = "remote";
 
+/**
+ * How many times a remote put tries to merge after the local file changed
+ * under it (a save during the download or the merge) before it settles for
+ * a conflict copy, which does not touch the local file.
+ */
+const MAX_MERGE_ATTEMPTS = 3;
+
+/**
+ * How many refused changes in a row to one file before the pull gives up with
+ * an error (and the next pull tries again). Each refusal means the file
+ * changed again, so this only trips on a file rewritten nonstop, or a vault
+ * that refuses wrongly.
+ */
+const MAX_GUARD_ATTEMPTS = 10;
+
+function checkAttempts(attempt: number, path: string): void {
+  if (attempt >= MAX_GUARD_ATTEMPTS) {
+    throw new SyncError(`${path} kept changing while it was being synced`);
+  }
+}
+
 export class SyncEngine {
   private readonly o: Required<
     Omit<
@@ -237,6 +259,11 @@ export class SyncEngine {
   record(path: string): FileRecord | undefined {
     const r = this.files.get(path);
     return r && structuredClone(r);
+  }
+
+  /** The SHA-256 of the server's version of `path`, or `null` if it has none. */
+  syncedSha256(path: string): string | null {
+    return this.files.get(path)?.syncedSha256 ?? null;
   }
 
   on(listener: (event: SyncEvent) => void): () => void {
@@ -478,33 +505,94 @@ export class SyncEngine {
     };
   }
 
-  private async localBytes(
-    path: string,
-    local: LocalFile,
-  ): Promise<Uint8Array> {
-    return local.data ?? (await this.o.vault.read(path));
-  }
+  // Every change the engine makes to the vault goes through replaceFile,
+  // removeFile or moveFile. The engine decides from a read and then waits (for
+  // a download, a merge base, a read), and the user can save meanwhile. So the
+  // write or delete names the hash the decision was made on, and the vault
+  // refuses it if the file changed. The caller then decides again from the
+  // file as it is now. Each records an echo first, so the vault event for the
+  // engine's own change is dropped; a refused change takes its echo back,
+  // and a user save is never mistaken for one because notifyChange compares
+  // hashes.
 
-  private async writeFile(
+  /**
+   * Writes `data` to `path` if the file still has the hash `expected` (`null`:
+   * there is no file). Returns the written file, or `null` if the file changed
+   * since the engine read it; then nothing was written.
+   */
+  private async replaceFile(
     path: string,
+    expected: string | null,
     data: Uint8Array,
     mtime?: number,
-  ): Promise<LocalFile> {
+  ): Promise<LocalFile | null> {
     const sha256 = sha256Hex(data);
     this.echoes.set(path, sha256);
-    await this.o.vault.write(path, data, mtime === undefined ? {} : { mtime });
-    const st = await this.o.vault.stat(path);
-    return { sha256, size: data.length, mtime: st?.mtime ?? 0 };
+    let st: FileStat | null;
+    try {
+      st = await this.o.vault.writeIfUnchanged(
+        path,
+        expected,
+        data,
+        mtime === undefined ? {} : { mtime },
+      );
+    } catch (e) {
+      this.dropEcho(path, sha256);
+      throw e;
+    }
+    if (!st) {
+      this.dropEcho(path, sha256);
+      return null;
+    }
+    return { sha256, size: data.length, mtime: st.mtime };
   }
 
-  private async deleteFile(path: string): Promise<void> {
+  /** Deletes `path` if it still has the hash `expected`. False if it changed. */
+  private async removeFile(path: string, expected: string): Promise<boolean> {
     this.echoes.set(path, null);
-    await this.o.vault.delete(path);
+    let deleted: boolean;
+    try {
+      deleted = await this.o.vault.deleteIfUnchanged(path, expected);
+    } catch (e) {
+      this.dropEcho(path, null);
+      throw e;
+    }
+    if (!deleted) this.dropEcho(path, null);
+    return deleted;
   }
 
-  private async renameFile(from: string, to: string): Promise<void> {
-    this.renameEchoes.add(renameKey(from, to));
-    await this.o.vault.rename(from, to);
+  /**
+   * Moves `from` to `to`. Returns false, moving nothing, if `to` was taken or
+   * `from` was gone by then. The content moves as it is, so the caller hashes
+   * `to` afterwards.
+   */
+  private async moveFile(from: string, to: string): Promise<boolean> {
+    const key = renameKey(from, to);
+    this.renameEchoes.add(key);
+    try {
+      await this.o.vault.rename(from, to);
+      return true;
+    } catch (e) {
+      this.renameEchoes.delete(key);
+      if (!(await this.o.vault.stat(from)) || (await this.o.vault.stat(to))) {
+        return false;
+      }
+      throw e;
+    }
+  }
+
+  /** Takes back the echo of a change the engine did not make. */
+  private dropEcho(path: string, hash: string | null): void {
+    // A vault event may already have taken it.
+    if (this.echoes.has(path) && this.echoes.get(path) === hash) {
+      this.echoes.delete(path);
+    }
+  }
+
+  /** Downloads `v` on the first call and returns the same bytes after. */
+  private lazyDownload(v: SyncedVersion): () => Promise<Uint8Array> {
+    let data: Promise<Uint8Array> | undefined;
+    return () => (data ??= this.download(v));
   }
 
   /** Downloads, decrypts and reassembles a version, checking size and hash. */
@@ -638,6 +726,10 @@ export class SyncEngine {
    * synced one. Without one, the remote version simply replaces it. With
    * one, a local delete loses to the remote modify, a local rename takes the
    * remote edit along, and a local edit goes to the conflict resolver.
+   *
+   * If the local file changes before the engine acts (a save during the
+   * download, say), the guarded write refuses, and the put is decided again
+   * from the file as it is now: usually a conflict with the new local edit.
    */
   private async applyPut(
     path: string,
@@ -645,21 +737,44 @@ export class SyncEngine {
     origin: Origin,
   ): Promise<void> {
     if (this.o.isExcluded(path)) return;
-    const local = await this.readLocal(path, true);
+    const remote = this.lazyDownload(v);
+    for (let attempt = 0; ; attempt++) {
+      checkAttempts(attempt, path);
+      if (await this.tryApplyPut(path, v, origin, remote, attempt)) return;
+    }
+  }
+
+  /** One attempt at `applyPut`. False if the local file changed meanwhile. */
+  private async tryApplyPut(
+    path: string,
+    v: SyncedVersion,
+    origin: Origin,
+    remote: () => Promise<Uint8Array>,
+    attempt: number,
+  ): Promise<boolean> {
+    // After a refused write, hash the file again rather than trust the cache.
+    const local = await this.readLocal(path, attempt === 0);
     const base = this.syncedOf(this.files.get(path));
     if (local && local.sha256 === v.sha256) {
       this.setRecord(path, local, v);
-      return;
+      return true;
     }
     if (
       !local &&
       base &&
-      (await this.applyPutToRenamed(path, v, base, origin))
+      (await this.applyPutToRenamed(path, v, base, origin, remote))
     ) {
-      return;
+      return true;
     }
     const changed = (local?.sha256 ?? null) !== (base?.sha256 ?? null);
     if (!changed || !local) {
+      const written = await this.replaceFile(
+        path,
+        local?.sha256 ?? null,
+        await remote(),
+        v.mtime,
+      );
+      if (!written) return false;
       if (changed) {
         this.emit({
           type: "conflict",
@@ -669,15 +784,13 @@ export class SyncEngine {
           kept: "remote",
         });
       }
-      const written = await this.writeFile(
-        path,
-        await this.download(v),
-        v.mtime,
-      );
       this.setRecord(path, written, v);
-      return;
+      return true;
     }
-    await this.resolveConflict(path, local, v, base, origin, v);
+    return this.resolveConflict(path, local, v, base, origin, v, {
+      remote,
+      copyOnly: attempt >= MAX_MERGE_ATTEMPTS,
+    });
   }
 
   /**
@@ -685,6 +798,10 @@ export class SyncEngine {
    * remote version `v`, and both started from `base`. The resolver merges
    * them, or the remote version is written as a conflict copy. `synced` is
    * what the index records as the server's version of `path` afterwards.
+   *
+   * Returns false, having changed nothing, if the local file changed before
+   * the merged version could replace it. `copyOnly` skips the resolver; a
+   * conflict copy leaves the local file alone, so it always succeeds.
    */
   private async resolveConflict(
     path: string,
@@ -693,43 +810,65 @@ export class SyncEngine {
     base: SyncedVersion | null,
     origin: Origin,
     synced: SyncedVersion | null,
-  ): Promise<void> {
-    const resolution = await this.o.resolver.resolve({
-      path,
-      local: await this.localBytes(path, local),
-      remote: { ...this.version(v), deviceId: origin.deviceId, ts: origin.ts },
-      base: base && this.version(base),
-    });
-    if (resolution.kind === "merged") {
-      const written = await this.writeFile(path, resolution.data);
-      this.setRecord(path, written, synced);
-      if (written.sha256 !== synced?.sha256) this.queue.add(path);
+    options: { remote: () => Promise<Uint8Array>; copyOnly: boolean },
+  ): Promise<boolean> {
+    const { remote } = options;
+    if (!options.copyOnly) {
+      // The resolver needs the bytes, and the merge must replace exactly the
+      // bytes it was given.
+      const current = local.data ? local : await this.readLocal(path, false);
+      if (!current || current.sha256 !== local.sha256) return false;
+      const resolution = await this.o.resolver.resolve({
+        path,
+        local: current.data!,
+        remote: {
+          ...this.version(v),
+          load: remote,
+          deviceId: origin.deviceId,
+          ts: origin.ts,
+        },
+        base: base && this.version(base),
+      });
+      if (resolution.kind === "merged") {
+        const written = await this.replaceFile(
+          path,
+          current.sha256,
+          resolution.data,
+        );
+        if (!written) return false;
+        this.setRecord(path, written, synced);
+        if (written.sha256 !== synced?.sha256) this.queue.add(path);
+        this.emit({
+          type: "conflict",
+          kind: "merged",
+          path,
+          deviceId: origin.deviceId,
+        });
+        return true;
+      }
+    }
+    const data = await remote();
+    for (let attempt = 0; ; attempt++) {
+      checkAttempts(attempt, path);
+      const copyPath = await this.freeConflictPath(path, origin);
+      // `null`: only if nothing took the name since freeConflictPath looked.
+      const copy = await this.replaceFile(copyPath, null, data, v.mtime);
+      if (!copy) continue;
+      this.setRecord(copyPath, copy, null);
+      // Keep the local file, now as an edit on top of `synced`. It is queued,
+      // so a save since `local` was read is pushed with its own content.
+      this.setRecord(path, local, synced);
+      this.queue.add(path);
+      this.queue.add(copyPath);
       this.emit({
         type: "conflict",
-        kind: "merged",
+        kind: "both-modified",
         path,
+        copyPath,
         deviceId: origin.deviceId,
       });
-      return;
+      return true;
     }
-    const copyPath = await this.freeConflictPath(path, origin);
-    const copy = await this.writeFile(
-      copyPath,
-      await this.download(v),
-      v.mtime,
-    );
-    this.setRecord(copyPath, copy, null);
-    // Keep the local file, now as an edit on top of `synced`.
-    this.setRecord(path, local, synced);
-    this.queue.add(path);
-    this.queue.add(copyPath);
-    this.emit({
-      type: "conflict",
-      kind: "both-modified",
-      path,
-      copyPath,
-      deviceId: origin.deviceId,
-    });
   }
 
   /**
@@ -743,6 +882,7 @@ export class SyncEngine {
     v: SyncedVersion,
     base: SyncedVersion,
     origin: Origin,
+    remote: () => Promise<Uint8Array>,
   ): Promise<boolean> {
     const to = composeRenames(this.pending().renames).find(
       (r) => r.from === path,
@@ -750,45 +890,64 @@ export class SyncEngine {
     if (!to || this.o.isExcluded(to) || this.syncedOf(this.files.get(to))) {
       return false;
     }
-    const target = await this.readLocal(to, true);
-    if (!target) return false;
-    // `path` keeps the server's version, so the pending rename is pushed as
-    // a rename of it, and any difference at `to` as a put after it.
-    this.setRecord(path, null, v);
-    if (target.sha256 === v.sha256) return true;
-    if (target.sha256 === base.sha256) {
-      const written = await this.writeFile(to, await this.download(v), v.mtime);
-      this.setRecord(to, written, null);
-      return true;
+    for (let attempt = 0; ; attempt++) {
+      checkAttempts(attempt, to);
+      const target = await this.readLocal(to, attempt === 0);
+      if (!target) return false;
+      let done = true;
+      if (target.sha256 === base.sha256) {
+        const written = await this.replaceFile(
+          to,
+          target.sha256,
+          await remote(),
+          v.mtime,
+        );
+        if (written) this.setRecord(to, written, null);
+        done = written !== null;
+      } else if (target.sha256 !== v.sha256) {
+        done = await this.resolveConflict(to, target, v, base, origin, null, {
+          remote,
+          copyOnly: attempt >= MAX_MERGE_ATTEMPTS,
+        });
+      }
+      if (done) {
+        // `path` keeps the server's version, so the pending rename is pushed
+        // as a rename of it, and any difference at `to` as a put after it.
+        this.setRecord(path, null, v);
+        return true;
+      }
     }
-    await this.resolveConflict(to, target, v, base, origin, null);
-    return true;
   }
 
   /** A remote delete. A local edit wins and is uploaded again as a new file. */
   private async applyDelete(path: string, origin: Origin): Promise<void> {
     if (this.o.isExcluded(path)) return;
-    const local = await this.readLocal(path, true);
-    const base = this.syncedOf(this.files.get(path));
-    if (!local) {
-      this.removeRecord(path);
+    for (let attempt = 0; ; attempt++) {
+      checkAttempts(attempt, path);
+      const local = await this.readLocal(path, attempt === 0);
+      const base = this.syncedOf(this.files.get(path));
+      if (!local) {
+        this.removeRecord(path);
+        return;
+      }
+      if (local.sha256 === base?.sha256) {
+        // Refused if the file changed since it was read: decide again.
+        if (!(await this.removeFile(path, local.sha256))) continue;
+        this.removeRecord(path);
+        return;
+      }
+      this.setRecord(path, local, null);
+      this.queue.add(path);
+      if (base) {
+        this.emit({
+          type: "conflict",
+          kind: "delete-vs-modify",
+          path,
+          deviceId: origin.deviceId,
+          kept: "local",
+        });
+      }
       return;
-    }
-    if (local.sha256 === base?.sha256) {
-      await this.deleteFile(path);
-      this.removeRecord(path);
-      return;
-    }
-    this.setRecord(path, local, null);
-    this.queue.add(path);
-    if (base) {
-      this.emit({
-        type: "conflict",
-        kind: "delete-vs-modify",
-        path,
-        deviceId: origin.deviceId,
-        kept: "local",
-      });
     }
   }
 
@@ -811,16 +970,22 @@ export class SyncEngine {
     if (!this.o.isExcluded(from) && !this.o.isExcluded(to)) {
       const local = await this.readLocal(from, true);
       const target = await this.o.vault.stat(to);
-      if (local && !target && !this.syncedOf(this.files.get(to))) {
-        await this.renameFile(from, to);
+      if (
+        local &&
+        !target &&
+        !this.syncedOf(this.files.get(to)) &&
+        (await this.moveFile(from, to))
+      ) {
+        // A save just before the move moved with the file, so trust `local`
+        // only if size and mtime say the content is still the one hashed.
         const st = await this.o.vault.stat(to);
+        const now =
+          st && st.size === local.size && st.mtime === local.mtime
+            ? local
+            : await this.readLocal(to, false);
         this.removeRecord(from);
-        this.setRecord(
-          to,
-          { ...local, mtime: st?.mtime ?? local.mtime },
-          moved,
-        );
-        if (local.sha256 !== synced.sha256) this.queue.add(to);
+        this.setRecord(to, now, moved);
+        if ((now?.sha256 ?? null) !== synced.sha256) this.queue.add(to);
         return;
       }
     }

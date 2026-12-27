@@ -344,13 +344,15 @@ export class VersionHistory {
 
 /**
  * What a restore needs from the sync side: telling the engine about a write,
- * pushing, and what is still unpushed. A `SyncEngine` fits; the plugin
- * passes its session.
+ * pushing, what is still unpushed, and what the server holds for a path. A
+ * `SyncEngine` fits; the plugin passes its session.
  */
 export interface RestoreSink {
   notifyChange(path: string): Promise<void>;
   flush(): Promise<void>;
   readonly pendingPaths: readonly string[];
+  /** The SHA-256 of the server's version of `path`, or `null` if it has none. */
+  syncedSha256(path: string): string | null;
 }
 
 /** The file has local changes that could not be pushed before a restore. */
@@ -363,14 +365,19 @@ export class UnsyncedChangesError extends SyncError {
   }
 }
 
+/** Pushes of a file that keeps changing under a restore before it gives up. */
+const MAX_RESTORE_ATTEMPTS = 3;
+
 /**
  * Restores `version` by writing its content to `path` (by default, where the
  * version was) and pushing it through the normal push path, as a new version
  * on top of whatever the server holds. Returns the path written.
  *
  * A file already at `path` is pushed first, so its content stays in history.
- * If that push fails (offline, say), nothing is written and this throws
- * `UnsyncedChangesError`.
+ * The write then goes ahead only if the file still holds what was pushed; an
+ * edit saved after the push is pushed in turn before the restore tries
+ * again. If a push fails (offline, say), or the file is not synced at all,
+ * nothing is written and this throws `UnsyncedChangesError`.
  */
 export async function restoreVersion(
   deps: { history: VersionHistory; vault: VaultAdapter; sync: RestoreSink },
@@ -379,15 +386,25 @@ export async function restoreVersion(
 ): Promise<string> {
   const { history, vault, sync } = deps;
   const data = await history.content(version);
-  if (await vault.stat(path)) {
-    await sync.notifyChange(path);
-    await sync.flush();
-    if (sync.pendingPaths.includes(path)) throw new UnsyncedChangesError(path);
+  for (let attempt = 1; attempt <= MAX_RESTORE_ATTEMPTS; attempt++) {
+    let expected: string | null = null;
+    if (await vault.stat(path)) {
+      await sync.notifyChange(path);
+      await sync.flush();
+      if (sync.pendingPaths.includes(path)) {
+        throw new UnsyncedChangesError(path);
+      }
+      expected = sync.syncedSha256(path);
+      // A file the engine does not sync (an excluded path): not in history.
+      if (expected === null) throw new UnsyncedChangesError(path);
+    }
+    if (await vault.writeIfUnchanged(path, expected, data)) {
+      await sync.notifyChange(path);
+      await sync.flush();
+      return path;
+    }
   }
-  await vault.write(path, data);
-  await sync.notifyChange(path);
-  await sync.flush();
-  return path;
+  throw new UnsyncedChangesError(path);
 }
 
 /**

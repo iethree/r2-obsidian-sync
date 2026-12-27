@@ -518,6 +518,7 @@ describe("restoring", () => {
       get pendingPaths() {
         return a.engine.pendingPaths;
       },
+      syncedSha256: (p: string) => a.engine.syncedSha256(p),
     };
     await expect(
       restoreVersion({ history: h, vault: a.vault, sync: offline }, oldest),

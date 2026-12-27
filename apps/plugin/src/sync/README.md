@@ -79,9 +79,29 @@ with the conflict rules below. Unpushed changes survive. The base version of a
 local edit is usually gone by then, so a text edit that both sides made
 becomes a conflict copy instead of a merge. A `reloaded` event tells the UI.
 
+**Guarded changes.** The engine decides what to do with a file from a read,
+then waits (for a download, a merge base) before it acts, and the user can
+save in between. So every write and delete goes through
+`VaultAdapter.writeIfUnchanged` or `deleteIfUnchanged`, which name the SHA-256
+the decision was made on (`null`: no file) and do nothing if the file changed.
+A refused change is decided again from the file as it is now: a remote put
+then meets the new local edit in the resolver, and a remote delete keeps it.
+A merge refused 3 times in a row becomes a conflict copy, which leaves the
+local file alone. A remote rename moves the file as it is and hashes the new
+path afterwards, so a save just before the move is pushed. This covers normal
+pulls, merges and conflict copies, edits following a rename, deletes, the
+checkpoint reload after a 410 and `restoreVersion`. `MemoryVault` checks and
+acts in one synchronous step, and its `beforeGuarded` hook lets a test save at
+that exact moment. `ObsidianVaultAdapter` uses `vault.process` (atomic) for
+text and `createBinary` (refuses to overwrite) for new files. Binary writes,
+deletes and the config folder recheck just before acting, which leaves a
+short window; the comment at the top of `vault-adapter.ts` describes it.
+
 **Echo suppression.** Before each write, delete or rename the engine records the
 path and the hash it is writing. When the vault event for it arrives, the
-engine checks the file still has that hash and drops the event.
+engine checks the file still has that hash and drops the event. A user save
+never matches, so it is queued, even if it lands while the engine's write is
+in progress; a refused write takes its echo back.
 
 **Rollback detection.** The index keeps the highest head the server has
 reported. A lower head later, from a listing or a 409, raises `RollbackError`
@@ -153,8 +173,10 @@ rollback.
 `restoreVersion` writes a version's content back to the vault and pushes it
 through the normal push path, so it lands as a new commit on top of the
 current one. A file already at the path is pushed first, so unsynced edits
-stay in history; if they cannot be pushed it throws `UnsyncedChangesError` and
-writes nothing. `restoreDeleted` restores a deleted file to its old path, or
+stay in history. The write is conditional on the file still holding what was
+pushed, so a save after that push is pushed too before the restore tries
+again. If edits cannot be pushed it throws `UnsyncedChangesError` and writes
+nothing. `restoreDeleted` restores a deleted file to its old path, or
 to `name (restored).ext` if another file took it.
 
 ## Checkpoints and GC

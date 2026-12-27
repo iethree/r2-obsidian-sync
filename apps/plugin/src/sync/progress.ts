@@ -127,8 +127,14 @@ export class ProgressMeter {
         }
         return data;
       },
-      write: async (path, data, options) => {
-        await inner.write(path, data, options);
+      writeIfUnchanged: async (path, expected, data, options) => {
+        const written = await inner.writeIfUnchanged(
+          path,
+          expected,
+          data,
+          options,
+        );
+        if (!written) return null;
         // The engine reads back what it wrote to spot the vault's echo of
         // the write; that is not a file checked.
         this.seen.add(path);
@@ -136,6 +142,7 @@ export class ProgressMeter {
           this.s.filesWritten++;
           this.s.bytesWritten += data.length;
         });
+        return written;
       },
     });
   }
