@@ -117,7 +117,7 @@ export class SetupModal extends Modal {
       .setDesc("The URL of your Cloudflare Worker.")
       .addText((t) =>
         t
-          .setPlaceholder("https://privatesync.infopanel.org")
+          .setPlaceholder("https://sync.example.com")
           .setValue(url)
           .onChange((v) => (url = v)),
       );

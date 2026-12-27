@@ -78,7 +78,7 @@ export function normalizeServerUrl(input: string): string {
     url = new URL(trimmed);
   } catch {
     throw new Error(
-      "Enter the server URL, for example https://privatesync.infopanel.org",
+      "Enter the URL of your PrivateSync Worker, for example https://sync.example.com",
     );
   }
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);

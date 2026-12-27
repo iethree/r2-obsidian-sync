@@ -3,6 +3,9 @@
 # yet. See docs/deploy.md and docs/install.md.
 #
 # Repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+# Repository variable: WORKER_DOMAIN, the Worker's custom domain (for example
+# sync.example.com). Unset, the Worker is served at workers.dev; the deploy
+# fails instead if the Worker already has a custom domain.
 # ADMIN_SECRET must already be set on the Worker (the first deploy is manual).
 
 name: Deploy and release
@@ -44,12 +47,13 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - name: wrangler deploy
+      - name: Deploy the Worker
         working-directory: apps/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: bunx wrangler deploy
+          WORKER_DOMAIN: ${{ vars.WORKER_DOMAIN }}
+        run: bun run deploy
 
   # After the Worker, so a new plugin never reaches devices before the Worker
   # it needs (docs/install.md, "After updating from an earlier version").

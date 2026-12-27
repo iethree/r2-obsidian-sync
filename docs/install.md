@@ -96,8 +96,8 @@ tab or the command palette.
 
 Setup asks for these, in order:
 
-1. **Server.** Enter the Worker URL, `https://privatesync.infopanel.org` (see
-   [deploy.md](deploy.md#4-the-worker-url)). Leave "Sign in
+1. **Server.** Enter your Worker's URL, such as `https://sync.example.com` (see
+   [deploy.md](deploy.md#5-the-worker-url)). Leave "Sign in
    with" on "Admin secret (first device)", enter the admin secret, and click
    Connect. The Worker returns a device token, which the plugin saves.
 2. **Account.** The server has no account yet, so the plugin asks you to create

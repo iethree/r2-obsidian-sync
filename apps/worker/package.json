@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "bun scripts/deploy.ts"
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",

@@ -63,7 +63,7 @@ export function fetchTransport(
 }
 
 export interface HttpApiClientOptions {
-  /** The Worker's URL, for example `https://privatesync.infopanel.org`. */
+  /** The Worker's URL, for example `https://sync.example.com`. */
   baseUrl: string;
   deviceToken: string;
   transport?: HttpTransport;

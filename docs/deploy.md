@@ -12,10 +12,10 @@ leave your devices.
 - A Cloudflare account. The Workers Free plan supports SQLite-backed Durable
   Objects. R2 must be turned on for the account (R2 in the dashboard). R2 asks
   for a payment method even when your usage stays inside the free tier.
-- The zone `infopanel.org` in the same account. `wrangler.jsonc` serves the
-  Worker at the custom domain `privatesync.infopanel.org`, and Cloudflare can
-  only create a custom domain in a zone the account holds (see
-  [step 4](#4-the-worker-url) to use another domain).
+- Optional: a domain whose zone is in the same account, to serve the Worker at
+  a hostname such as `sync.example.com`. Cloudflare can only create a custom
+  domain in a zone the account holds. Without one, the Worker is served at its
+  `workers.dev` URL (see [step 3](#3-choose-the-worker-url)).
 - [Bun](https://bun.com) and a clone of this repository.
 
 Wrangler is a dev dependency of `apps/worker`, so you do not install it
@@ -52,7 +52,42 @@ Generate a long random value and save it in your password manager:
 openssl rand -base64 32
 ```
 
-## 3. Deploy
+## 3. Choose the Worker URL
+
+The domain is set in one place, the variable `WORKER_DOMAIN`. Nothing in the
+repository names a domain. Choose one of these:
+
+- **A custom domain.** Set `WORKER_DOMAIN` to a bare hostname in a zone of your
+  account, such as `sync.example.com` (no `https://`, no path). For deploys
+  from your machine, put it in `apps/worker/.env`, which is git-ignored:
+
+  ```bash
+  echo 'WORKER_DOMAIN=sync.example.com' > .env   # in apps/worker
+  ```
+
+  For deploys from GitHub Actions, set the repository variable `WORKER_DOMAIN`
+  too (see [Deploy from GitHub Actions](#deploy-from-github-actions)). The
+  Worker is then served only at `https://sync.example.com`; `workers.dev`
+  stays off.
+
+- **workers.dev.** Leave `WORKER_DOMAIN` unset. The Worker is served at
+  `https://privatesync.<your-subdomain>.workers.dev`.
+
+`bun run deploy` (in `apps/worker`) runs `scripts/deploy.ts`, which reads
+`WORKER_DOMAIN` and runs `wrangler deploy --domain <hostname>`, or plain
+`wrangler deploy` when it is unset. Other options go to `wrangler deploy`
+unchanged.
+
+To move a Worker from one custom domain to another, change `WORKER_DOMAIN` and
+deploy: the deploy replaces the Worker's custom domains with the new one. A
+deploy with `WORKER_DOMAIN` unset does not remove a custom domain the Worker
+already has. With Cloudflare credentials in the environment (as in GitHub
+Actions), `bun run deploy` fails in that case and names the domain to set, so
+a missing variable never quietly moves a live Worker to `workers.dev`. To move
+to `workers.dev`, first remove the custom domain in the dashboard (Workers &
+Pages > privatesync > Settings > Domains & Routes).
+
+## 4. Deploy
 
 `wrangler.jsonc` declares `ADMIN_SECRET` as a required secret. Upload the secret
 with the first deploy. Put it in a file outside the repository, deploy, then
@@ -60,17 +95,16 @@ delete the file:
 
 ```bash
 printf 'ADMIN_SECRET=%s\n' '<your admin secret>' > ~/privatesync-secrets.env
-bunx wrangler deploy --secrets-file ~/privatesync-secrets.env
+bun run deploy --secrets-file ~/privatesync-secrets.env
 rm ~/privatesync-secrets.env
 ```
 
-`bun run deploy` runs `wrangler deploy` with no options. Use it for later
-deploys: the secret stays set between deploys. Or let GitHub Actions deploy on
-each push to `main` (see
+Use `bun run deploy` with no options for later deploys: the secret stays set
+between deploys. Or let GitHub Actions deploy on each push to `main` (see
 [Deploy from GitHub Actions](#deploy-from-github-actions)).
 
-The first deploy creates the Worker `privatesync`. It also attaches the custom
-domain `privatesync.infopanel.org`: Cloudflare adds the DNS record and the
+The first deploy creates the Worker `privatesync`. With `WORKER_DOMAIN` set, it
+also attaches the custom domain: Cloudflare adds the DNS record and the
 certificate, which can take a few minutes to become active. If the hostname
 already has a DNS record, the deploy fails; delete that record and deploy again.
 
@@ -87,54 +121,49 @@ bunx wrangler secret put ADMIN_SECRET   # prompts for the new value
 A new admin secret does not revoke devices that are already enrolled. Each
 device keeps its own device token.
 
-To check the config without deploying, run `bunx wrangler deploy --dry-run`. It
+To check the config without deploying, run `bun run deploy --dry-run`. It
 lists the bindings `ACCOUNT`, `VAULT` and `BUCKET`.
 
-## 4. The Worker URL
+## 5. The Worker URL
 
-The Worker answers at:
-
-```text
-https://privatesync.infopanel.org
-```
-
-The plugin asks for this URL during setup. `wrangler.jsonc` sets
-`workers_dev` to `false`, so there is no `workers.dev` URL.
+The Worker answers at `https://<WORKER_DOMAIN>`, or at
+`https://privatesync.<your-subdomain>.workers.dev` when `WORKER_DOMAIN` is
+unset. The deploy prints the URL. The plugin asks for it during setup.
 
 To check that the Worker answers, send a request without a token. A `401`
 response with `missing bearer device token` means the Worker is running:
 
 ```bash
-curl -i https://privatesync.infopanel.org/v1/vaults
+curl -i https://sync.example.com/v1/vaults   # your Worker URL
 ```
-
-To use another domain, change `pattern` in the `routes` entry of
-`wrangler.jsonc` to a hostname in a zone of your account, and deploy again. To
-use the `workers.dev` URL instead, remove `routes` and set `workers_dev` to
-`true`; the URL is then `https://privatesync.<your-subdomain>.workers.dev`.
 
 ## Deploy from GitHub Actions
 
 The workflow `.github/workflows/release.yml` runs on every push to `main`, and
 from the Actions tab (Run workflow). It runs `bun run check`, then
-`wrangler deploy` from `apps/worker`, then publishes a plugin release if
+`bun run deploy` from `apps/worker`, then publishes a plugin release if
 `apps/plugin/manifest.json` has a new version (see
 [install.md](install.md#with-brat)). Runs go one at a time, so an older commit
 never deploys over a newer one.
 
 Before the first run:
 
-1. Do the first deploy by hand ([step 3](#3-deploy)), so that the bucket
+1. Do the first deploy by hand ([step 4](#4-deploy)), so that the bucket
    exists and `ADMIN_SECRET` is set. The workflow does not set the secret, and
    `wrangler deploy` fails while a required secret is missing.
 2. Create a Cloudflare API token from the "Edit Cloudflare Workers" template
-   (My Profile > API Tokens > Create Token). Limit it to your account and to
-   the zone `infopanel.org`.
+   (My Profile > API Tokens > Create Token). Limit it to your account and,
+   for a custom domain, to its zone.
 3. In the GitHub repository, open Settings > Secrets and variables > Actions
    and add two repository secrets:
    - `CLOUDFLARE_API_TOKEN`: the token.
    - `CLOUDFLARE_ACCOUNT_ID`: the account ID, shown on the account's Workers
      & Pages overview page.
+4. For a custom domain, open the Variables tab on the same page and add the
+   repository variable `WORKER_DOMAIN`, for example `sync.example.com`. Leave
+   it unset to deploy to `workers.dev`. If the Worker already has a custom
+   domain and the variable is unset, the deploy fails and names the domain to
+   set.
 
 ## Local development
 
