@@ -53,19 +53,28 @@ if they changed), then turn the plugin off and on, or restart Obsidian.
 plugins from the releases of a GitHub repository. It works the same on desktop
 and mobile, so it is the easier way to install on a phone.
 
-This repository has no release workflow. Publish a release yourself, from the
-GitHub repository that hosts your copy of this code:
+The workflow `.github/workflows/release.yml` publishes the releases. On each
+push to `main`, after the checks pass and the Worker is deployed (see
+[deploy.md](deploy.md#deploy-from-github-actions)), it reads `version` from
+`apps/plugin/manifest.json`. If there is no release with that tag yet, it
+builds `main.js` and creates one, with the tag set to exactly that version (no
+`v` prefix) and `main.js`, `manifest.json` and `styles.css` as assets.
 
-1. Set `version` in `apps/plugin/manifest.json`. Each new release needs a
-   higher version.
-2. Build, then create a release whose tag is exactly that version (no `v`
-   prefix) and that has the three files as assets:
+To publish a new version:
 
-   ```bash
-   cd apps/plugin
-   bun run build
-   gh release create 0.1.0 main.js manifest.json styles.css --title 0.1.0
-   ```
+1. Set `version` in `apps/plugin/manifest.json` to a higher version. A version
+   with a suffix, such as `0.2.0-beta.1`, becomes a pre-release; BRAT installs
+   those too.
+2. Push to `main`. If the version already has a release, the workflow skips
+   the release step.
+
+To publish by hand instead, build and create the release yourself:
+
+```bash
+cd apps/plugin
+bun run build
+gh release create 0.1.0 main.js manifest.json styles.css --title 0.1.0
+```
 
 Then, in each vault:
 

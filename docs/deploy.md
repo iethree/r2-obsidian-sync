@@ -65,7 +65,9 @@ rm ~/privatesync-secrets.env
 ```
 
 `bun run deploy` runs `wrangler deploy` with no options. Use it for later
-deploys: the secret stays set between deploys.
+deploys: the secret stays set between deploys. Or let GitHub Actions deploy on
+each push to `main` (see
+[Deploy from GitHub Actions](#deploy-from-github-actions)).
 
 The first deploy creates the Worker `privatesync`. It also attaches the custom
 domain `privatesync.infopanel.org`: Cloudflare adds the DNS record and the
@@ -110,6 +112,29 @@ To use another domain, change `pattern` in the `routes` entry of
 `wrangler.jsonc` to a hostname in a zone of your account, and deploy again. To
 use the `workers.dev` URL instead, remove `routes` and set `workers_dev` to
 `true`; the URL is then `https://privatesync.<your-subdomain>.workers.dev`.
+
+## Deploy from GitHub Actions
+
+The workflow `.github/workflows/release.yml` runs on every push to `main`, and
+from the Actions tab (Run workflow). It runs `bun run check`, then
+`wrangler deploy` from `apps/worker`, then publishes a plugin release if
+`apps/plugin/manifest.json` has a new version (see
+[install.md](install.md#with-brat)). Runs go one at a time, so an older commit
+never deploys over a newer one.
+
+Before the first run:
+
+1. Do the first deploy by hand ([step 3](#3-deploy)), so that the bucket
+   exists and `ADMIN_SECRET` is set. The workflow does not set the secret, and
+   `wrangler deploy` fails while a required secret is missing.
+2. Create a Cloudflare API token from the "Edit Cloudflare Workers" template
+   (My Profile > API Tokens > Create Token). Limit it to your account and to
+   the zone `infopanel.org`.
+3. In the GitHub repository, open Settings > Secrets and variables > Actions
+   and add two repository secrets:
+   - `CLOUDFLARE_API_TOKEN`: the token.
+   - `CLOUDFLARE_ACCOUNT_ID`: the account ID, shown on the account's Workers
+     & Pages overview page.
 
 ## Local development
 

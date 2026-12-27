@@ -7,9 +7,12 @@ encryption. See [spec.md](spec.md) for the requirements and
 ## Getting started
 
 1. [Deploy the Worker](docs/deploy.md): create the R2 bucket, set
-   `ADMIN_SECRET`, run `wrangler deploy` and find the Worker URL.
+   `ADMIN_SECRET`, run `wrangler deploy` and find the Worker URL. After that,
+   `.github/workflows/release.yml` deploys on each push to `main`.
 2. [Install the plugin](docs/install.md): build it, install it by hand or with
    BRAT on desktop and mobile, set up the first device, and pair the others.
+   The same workflow publishes a release for BRAT when the plugin's
+   `manifest.json` version changes.
 3. [Test on phones](docs/mobile-testing.md): a manual checklist for iOS and
    Android, including the crypto benchmark command.
 
