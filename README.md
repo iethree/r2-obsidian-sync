@@ -38,11 +38,13 @@ synced data is gone.** Nobody can reset it for you.
 You need [Bun](https://bun.com), Obsidian 1.6.6 or later, and a Cloudflare
 account with R2 turned on.
 
-1. [Deploy the Worker](docs/deploy.md). `apps/worker/wrangler.jsonc` is set to
-   my domain, `privatesync.infopanel.org`, so
-   [change it to yours](docs/deploy.md#4-the-worker-url) first.
-2. [Install the plugin](docs/install.md) on each device, then set up the first
-   device and pair the others with it.
+1. [Deploy the Worker](docs/deploy.md). No domain is hard-coded: set
+   `WORKER_DOMAIN` to your own hostname (for example `sync.example.com`) in
+   `apps/worker/.env`, then run `bun run deploy` in `apps/worker`. Leave it unset
+   to use `workers.dev`. See
+   [Choose the Worker URL](docs/deploy.md#3-choose-the-worker-url).
+2. [Install the plugin](docs/install.md) on each device. Enter your Worker URL
+   during setup, then set up the first device and pair the others with it.
 
 ## Development
 
@@ -70,8 +72,12 @@ To run the Worker locally, see
 Code in `apps/plugin` and `packages/` also runs on phones, so it can't use Node
 or Bun APIs. The type check and tests enforce this.
 
-Pushing to `main` deploys the Worker, and publishes a plugin release if the
-version in `apps/plugin/manifest.json` is new. See
+Pushing to `main` deploys the Worker with `bun run deploy`, and publishes a
+plugin release if the version in `apps/plugin/manifest.json` is new. For a
+custom domain, set the repository variable `WORKER_DOMAIN` (Settings > Secrets
+and variables > Actions > Variables) to the same hostname. If the Worker
+already has a custom domain and the variable is missing, the deploy fails on
+purpose instead of moving the Worker. See
 [Deploy from GitHub Actions](docs/deploy.md#deploy-from-github-actions).
 
 The design is in [docs/technical-plan.md](docs/technical-plan.md). The automated
