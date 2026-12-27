@@ -1,71 +1,79 @@
-# privatesync
+# PrivateSync
 
-Syncs Obsidian vaults to a Cloudflare R2 bucket with end-to-end, post-quantum
-encryption. See [spec.md](spec.md) for the requirements and
-[docs/technical-plan.md](docs/technical-plan.md) for the design.
+An Obsidian plugin and a Cloudflare Worker that sync your vaults through your
+own R2 bucket. File contents and names are encrypted on your device, so
+Cloudflare stores only ciphertext.
 
-## Getting started
+This is a personal project for one user with several devices. It has no vault
+sharing between users and no hosted service: you deploy the Worker to your own
+Cloudflare account.
 
-1. [Deploy the Worker](docs/deploy.md): create the R2 bucket, set
-   `ADMIN_SECRET`, run `wrangler deploy` and find the Worker URL. After that,
-   `.github/workflows/release.yml` deploys on each push to `main`.
-2. [Install the plugin](docs/install.md): build it, install it by hand or with
-   BRAT on desktop and mobile, set up the first device, and pair the others.
-   The same workflow publishes a release for BRAT when the plugin's
-   `manifest.json` version changes.
-3. [Test on phones](docs/mobile-testing.md): a manual checklist for iOS and
-   Android, including the crypto benchmark command.
+## What it does
 
-## Layout
+- Syncs in both directions between desktop, iOS and Android, a few seconds
+  after you stop typing. Obsidian has to be open.
+- Handles several vaults under one account, each with its own key.
+- Keeps every version of every file by default. You can view, diff and restore
+  old versions, and bring back deleted files.
+- Merges edits to the same text file from two devices. If it can't merge them,
+  it keeps both versions.
+- Leaves `.obsidian/` alone unless you turn on config sync.
 
-A [Bun workspaces](https://bun.com/docs/pm/workspaces) monorepo:
+## Encryption
 
-| Path                 | Package                 | Runs in                        |
-| -------------------- | ----------------------- | ------------------------------ |
-| `packages/crypto/`   | `@privatesync/crypto`   | Obsidian (desktop and mobile)  |
-| `packages/protocol/` | `@privatesync/protocol` | Obsidian and the Worker        |
-| `apps/worker/`       | `@privatesync/worker`   | Cloudflare Workers             |
-| `apps/plugin/`       | `@privatesync/plugin`   | Obsidian (desktop and mobile)  |
-| `tests/e2e/`         | `@privatesync/e2e`      | `bun test` (plugin + Worker)   |
-| `docs/`              |                         | Design, deploy and format docs |
+Files are encrypted with XChaCha20-Poly1305. The master key is wrapped with your
+passphrase (through Argon2id), with a recovery key, and with each device's
+X-Wing key. X-Wing combines ML-KEM-768 and X25519, and is where the
+post-quantum part comes in.
 
-Each package has its code in `src/` and its tests next to it as `*.test.ts`.
+The server can still see object counts, approximate sizes, edit times and which
+device made each change. It can also delete or withhold data. The
+[threat model](docs/technical-plan.md#2-threat-model) covers the rest.
 
-### TypeScript configs
+**If you lose your passphrase, your recovery key and every set-up device, your
+synced data is gone.** Nobody can reset it for you.
 
-- `tsconfig.base.json`: the shared strict compiler options.
-- `tsconfig.browser.json`: `packages/*` and `apps/plugin` extend it. It has the
-  `ESNext` and `DOM` libs and no Bun or Node types, because this code runs in
-  Obsidian's browser environment, including mobile.
-- `apps/worker/tsconfig.json` uses `@cloudflare/workers-types` instead.
-- `tsconfig.test.json`: each package's `tsconfig.test.json` extends it for its
-  `*.test.ts` files, which run under `bun test` and so get Bun's types.
-- `tests/e2e/tsconfig.json` extends `tsconfig.test.json` and adds the Workers
-  types, because the end-to-end tests import both apps.
-- `tsconfig.json`: has no files of its own. It references every project above,
-  and `bun check` checks each one with its own options.
+## Setup
 
-## Commands
+You need [Bun](https://bun.com), Obsidian 1.6.6 or later, and a Cloudflare
+account with R2 turned on.
 
-Run these from the repository root.
+1. [Deploy the Worker](docs/deploy.md). `apps/worker/wrangler.jsonc` is set to
+   my domain, `privatesync.infopanel.org`, so
+   [change it to yours](docs/deploy.md#4-the-worker-url) first.
+2. [Install the plugin](docs/install.md) on each device, then set up the first
+   device and pair the others with it.
+
+## Development
+
+This is a Bun workspace. Run these from the repository root:
 
 ```bash
-bun install         # install dependencies for every workspace
-bun test            # run the tests of every workspace
-bun run typecheck   # type check every project
+bun install
+bun run check       # formatting, types and tests; CI runs this too
+bun test            # tests only
+bun run typecheck   # types only
 bun run fmt         # format the code
-bun run check       # check formatting, then type check, then test
 ```
 
-### Worker
+To run the Worker locally, see
+[Local development](docs/deploy.md#local-development).
 
-`apps/worker/wrangler.jsonc` declares the R2 bucket `BUCKET`, the
-SQLite-backed Durable Objects `AccountDO` and `VaultDO`, and the secret
-`ADMIN_SECRET`. Wrangler is for local runs and deploys only; the tests use
-`bun test` with `bun:sqlite` in place of Durable Object storage.
+| Path                                           | Contents                                               |
+| ---------------------------------------------- | ------------------------------------------------------ |
+| [`apps/plugin`](apps/plugin/README.md)         | The Obsidian plugin                                    |
+| `apps/worker`                                  | The Worker, its Durable Objects and R2 access          |
+| [`packages/crypto`](packages/crypto/README.md) | Keys, encryption and the encrypted formats             |
+| `packages/protocol`                            | API and object schemas shared by plugin and Worker     |
+| [`tests/e2e`](tests/e2e/README.md)             | Simulated devices syncing through the real Worker code |
 
-```bash
-cd apps/worker
-cp .dev.vars.example .dev.vars   # then set ADMIN_SECRET
-bun run dev                      # wrangler dev
-```
+Code in `apps/plugin` and `packages/` also runs on phones, so it can't use Node
+or Bun APIs. The type check and tests enforce this.
+
+Pushing to `main` deploys the Worker, and publishes a plugin release if the
+version in `apps/plugin/manifest.json` is new. See
+[Deploy from GitHub Actions](docs/deploy.md#deploy-from-github-actions).
+
+The design is in [docs/technical-plan.md](docs/technical-plan.md). The automated
+tests don't cover real phones; use the
+[mobile checklist](docs/mobile-testing.md) for those.
