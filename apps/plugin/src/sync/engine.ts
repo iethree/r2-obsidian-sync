@@ -26,12 +26,7 @@ import {
   DEFAULT_CHECKPOINT_INTERVAL,
 } from "./checkpoints.ts";
 import { downloadChunks } from "./assemble.ts";
-import {
-  decodeCheckpoint,
-  decodeCommit,
-  encodeCommit,
-  sha256Hex,
-} from "./codec.ts";
+import { encodeCommit, sha256Hex } from "./codec.ts";
 import {
   type ConflictResolver,
   type ConflictVersion,
@@ -45,19 +40,28 @@ import {
 } from "./errors.ts";
 import { mergeResolver } from "./merge.ts";
 import {
+  type PlannedMove,
+  type PlannedPut,
+  type PullPlan,
+  PullPlanner,
+} from "./pull-plan.ts";
+import {
   type ChangeBatch,
   ChangeQueue,
   DEFAULT_DEBOUNCE,
   type DebounceOptions,
 } from "./queue.ts";
+import { fetchCheckpoint, readCommits } from "./snapshot.ts";
 import {
   type Clock,
   type FileRecord,
   type FileStat,
   type IndexStore,
+  type Origin,
   type PendingChanges,
   type Rename,
   type SyncedVersion,
+  syncedOf,
   type SyncState,
   systemClock,
   type VaultAdapter,
@@ -141,13 +145,6 @@ interface LocalFile {
   data?: Uint8Array;
 }
 
-/** Where a remote change came from. */
-interface Origin {
-  seq: number;
-  deviceId: string;
-  ts: number;
-}
-
 interface PlannedChange {
   change: Change;
   /** For a put: the file as read. For a rename: the file at `to`. */
@@ -156,8 +153,12 @@ interface PlannedChange {
   pieces: Uint8Array[];
 }
 
-/** Device name used in conflict copies made from a checkpoint. */
-const CHECKPOINT_DEVICE = "remote";
+/**
+ * How much of a pull may be applied before the index is saved. The app can be
+ * killed at any time, and a resumed pull has to check the unsaved files again.
+ */
+const SAVE_EVERY_FILES = 32;
+const SAVE_EVERY_BYTES = 8 * 1024 * 1024;
 
 /**
  * How many times a remote put tries to merge after the local file changed
@@ -432,17 +433,6 @@ export class SyncEngine {
 
   // ------------------------------------------------------------ index state
 
-  private syncedOf(rec: FileRecord | undefined): SyncedVersion | null {
-    if (!rec || rec.syncedSha256 === null) return null;
-    return {
-      seq: rec.syncedSeq,
-      sha256: rec.syncedSha256,
-      size: rec.syncedSize,
-      chunks: rec.syncedChunks,
-      mtime: rec.syncedMtime,
-    };
-  }
-
   private setRecord(
     path: string,
     local: LocalFile | null,
@@ -466,6 +456,21 @@ export class SyncEngine {
     };
     this.files.set(path, rec);
     this.touched.set(path, rec);
+  }
+
+  /** Records that the server now has `v` at `path`. The local file is as it was. */
+  private setSynced(rec: FileRecord, v: SyncedVersion): void {
+    if (rec.syncedSeq === v.seq && rec.syncedSha256 === v.sha256) return;
+    const updated: FileRecord = {
+      ...rec,
+      syncedSeq: v.seq,
+      syncedSha256: v.sha256,
+      syncedSize: v.size,
+      syncedChunks: [...v.chunks],
+      syncedMtime: v.mtime,
+    };
+    this.files.set(rec.path, updated);
+    this.touched.set(rec.path, updated);
   }
 
   private removeRecord(path: string): void {
@@ -619,106 +624,135 @@ export class SyncEngine {
 
   // -------------------------------------------------------------------- pull
 
+  /**
+   * Pulls in two steps: plan the net change per file up to the head, then
+   * apply it. `lastSeq` moves only once all of it is applied. A pull that
+   * fails or is killed before that is planned again from the same `lastSeq`,
+   * and files it already wrote are recognised (see pull-plan.ts).
+   */
   private async pullLocked(): Promise<void> {
-    if (this.state.lastSeq === 0) await this.loadCheckpoint();
-    let applied = 0;
-    for (;;) {
-      let page;
-      try {
-        page = await this.o.api.listCommits(this.o.vaultId, this.state.lastSeq);
-      } catch (e) {
-        if (!isCommitsPruned(e)) throw e;
-        // GC pruned commits this device still needs: catch up from the
-        // latest checkpoint. Each reload moves lastSeq forward, so this ends.
-        const fromSeq = this.state.lastSeq;
-        const seq = await this.loadCheckpoint(true);
-        this.emit({ type: "reloaded", seq, fromSeq });
-        continue;
-      }
-      this.observeHead(page.head);
-      for (const stored of page.commits) {
-        if (stored.seq !== this.state.lastSeq + 1) {
-          throw new ProtocolError(
-            `expected commit ${this.state.lastSeq + 1}, got ${stored.seq}`,
-          );
-        }
-        const commit = decodeCommit(this.o.keys, this.o.vaultId, stored);
-        await this.applyCommit(stored.seq, commit);
-        applied++;
-      }
-      if (page.commits.length === 0 || this.state.lastSeq >= page.head) break;
-    }
+    const fromSeq = this.state.lastSeq;
+    const { planner, reloaded } = await this.planPull();
+    const plan = planner.finish();
+    await this.applyPlan(plan);
+    this.state = {
+      lastSeq: plan.seq,
+      highestSeq: Math.max(this.state.highestSeq, plan.seq),
+    };
     await this.persist();
-    if (applied > 0) {
-      this.emit({ type: "pulled", seq: this.state.lastSeq, commits: applied });
+    if (reloaded !== null) {
+      this.emit({ type: "reloaded", seq: reloaded, fromSeq });
+    }
+    if (plan.commits > 0) {
+      this.emit({ type: "pulled", seq: plan.seq, commits: plan.commits });
     }
   }
 
   /**
-   * Applies the latest checkpoint, if there is one, and returns its seq. A
-   * fresh device starts this way. So does a device that fell behind a GC
-   * (`required`): its index is reconciled with the checkpoint as if the
-   * commits in between had been applied. A synced path missing from the
-   * checkpoint is a remote delete, and every file in it a remote put, each
-   * with the usual conflict rules, so changes not yet pushed survive.
+   * Reads the pending commits into a planner. A fresh device starts from the
+   * latest checkpoint, if there is one. So does a device that fell behind a
+   * GC (a 410): its index is compared with the checkpoint as if the commits
+   * in between had been read, and `reloaded` is the checkpoint's seq.
    */
-  private async loadCheckpoint(required = false): Promise<number> {
-    const { api, keys, vaultId } = this.o;
-    const info = await api.latestCheckpoint(vaultId);
-    if (!info || info.seq <= this.state.lastSeq) {
-      if (!required) return this.state.lastSeq;
-      throw new ProtocolError(
-        `commits after ${this.state.lastSeq} were pruned, but there is no later checkpoint`,
-      );
-    }
-    const envelope = await api.getCheckpoint(vaultId, info.seq);
-    const checkpoint = decodeCheckpoint(keys, vaultId, info.seq, envelope);
-    const origin: Origin = {
-      seq: checkpoint.seq,
-      deviceId: CHECKPOINT_DEVICE,
-      ts: this.o.clock.now(),
-    };
-    const gone = [...this.files.values()].filter(
-      (r) => r.syncedSha256 !== null && !(r.path in checkpoint.files),
-    );
-    for (const r of gone) await this.applyDelete(r.path, origin);
-    for (const [path, f] of Object.entries(checkpoint.files)) {
-      await this.applyPut(path, { ...f, seq: checkpoint.seq }, origin);
-    }
-    this.state.lastSeq = checkpoint.seq;
-    this.state.highestSeq = Math.max(this.state.highestSeq, checkpoint.seq);
-    await this.persist();
-    return checkpoint.seq;
-  }
-
-  private async applyCommit(seq: number, commit: Commit): Promise<void> {
-    const origin: Origin = { seq, deviceId: commit.deviceId, ts: commit.ts };
-    for (const change of commit.changes) {
-      switch (change.op) {
-        case "put":
-          await this.applyPut(
-            change.path,
-            {
-              seq,
-              sha256: change.sha256,
-              size: change.size,
-              chunks: change.chunks,
-              mtime: change.mtime,
-            },
-            origin,
+  private async planPull(): Promise<{
+    planner: PullPlanner;
+    reloaded: number | null;
+  }> {
+    const { lastSeq } = this.state;
+    let planner =
+      (lastSeq === 0 && (await this.planFromCheckpoint(0))) ||
+      new PullPlanner({ ...this.plannerOptions(), seq: lastSeq });
+    let reloaded: number | null = null;
+    for (;;) {
+      const { seq } = planner;
+      try {
+        const commits = readCommits(this.o, seq, undefined, (head) =>
+          this.observeHead(head),
+        );
+        for await (const c of commits) planner.add(c.seq, c.commit);
+        return { planner, reloaded };
+      } catch (e) {
+        if (!isCommitsPruned(e)) throw e;
+        // GC pruned commits this device still needs. Each checkpoint is later
+        // than the last commit read, so this ends.
+        const after = planner.seq;
+        const next = await this.planFromCheckpoint(after);
+        if (!next) {
+          throw new ProtocolError(
+            `commits after ${after} were pruned, but there is no later checkpoint`,
           );
-          break;
-        case "delete":
-          await this.applyDelete(change.path, origin);
-          break;
-        case "rename":
-          await this.applyRename(change.from, change.to, origin);
-          break;
+        }
+        planner = next;
+        reloaded = next.seq;
       }
     }
-    this.state.lastSeq = seq;
-    this.state.highestSeq = Math.max(this.state.highestSeq, seq);
-    await this.persist();
+  }
+
+  /** A plan starting from the latest checkpoint, if it is later than `after`. */
+  private async planFromCheckpoint(after: number): Promise<PullPlanner | null> {
+    const info = await this.o.api.latestCheckpoint(this.o.vaultId);
+    if (!info || info.seq <= after) return null;
+    return new PullPlanner({
+      ...this.plannerOptions(),
+      seq: info.seq,
+      checkpoint: await fetchCheckpoint(this.o, info.seq),
+    });
+  }
+
+  private plannerOptions() {
+    return {
+      index: this.files,
+      unfinished: this.state.unfinished,
+      isExcluded: this.o.isExcluded,
+      now: this.o.clock.now(),
+    };
+  }
+
+  /**
+   * Applies a plan. Deletes and moves go first, so every put finds its path
+   * as the server's state has it. Only the puts download anything, and each
+   * is independent of the others.
+   */
+  private async applyPlan(plan: PullPlan): Promise<void> {
+    this.state.unfinished =
+      plan.moved.size > 0 ? { seq: plan.seq, moved: plan.moved } : undefined;
+    // Before any file moves: see UnfinishedPull.
+    if (this.state.unfinished) await this.persist();
+    let files = 0;
+    let bytes = 0;
+    const applied = async (size = 0) => {
+      files++;
+      bytes += size;
+      if (files < SAVE_EVERY_FILES && bytes < SAVE_EVERY_BYTES) return;
+      files = 0;
+      bytes = 0;
+      await this.persist();
+    };
+    try {
+      for (const { path, origin } of plan.deletes) {
+        await this.applyDelete(path, origin);
+        await applied();
+      }
+      for (const { cycle, steps } of plan.moves) {
+        if (cycle) await this.applyCycle(steps);
+        else for (const move of steps) await this.applyMove(move);
+        await applied();
+      }
+      for (const put of plan.puts) {
+        await this.applyPut(put);
+        await applied(put.version.size);
+      }
+    } catch (e) {
+      // Keep what was done, so the next pull does not do it again.
+      await this.persist().catch(() => {});
+      throw e;
+    }
+  }
+
+  /** Notes where the renamed file that belongs at `path` is now. */
+  private setMoved(path: string, from: string | null): void {
+    const file = this.state.unfinished?.moved.get(path);
+    if (file) file.from = from;
   }
 
   /**
@@ -730,35 +764,41 @@ export class SyncEngine {
    * If the local file changes before the engine acts (a save during the
    * download, say), the guarded write refuses, and the put is decided again
    * from the file as it is now: usually a conflict with the new local edit.
+   *
+   * If the server's content did not change (a file only moved, or edited and
+   * changed back), the local file is left alone, whatever it holds.
    */
-  private async applyPut(
-    path: string,
-    v: SyncedVersion,
-    origin: Origin,
-  ): Promise<void> {
-    if (this.o.isExcluded(path)) return;
-    const remote = this.lazyDownload(v);
-    for (let attempt = 0; ; attempt++) {
-      checkAttempts(attempt, path);
-      if (await this.tryApplyPut(path, v, origin, remote, attempt)) return;
+  private async applyPut(put: PlannedPut): Promise<void> {
+    const { path, version } = put;
+    const rec = this.files.get(path);
+    if (rec?.syncedSha256 === version.sha256) {
+      this.setSynced(rec, version);
+    } else {
+      const remote = this.lazyDownload(version);
+      for (let attempt = 0; ; attempt++) {
+        checkAttempts(attempt, path);
+        if (await this.tryApplyPut(put, remote, attempt)) break;
+      }
     }
+    this.setMoved(path, path);
   }
 
   /** One attempt at `applyPut`. False if the local file changed meanwhile. */
   private async tryApplyPut(
-    path: string,
-    v: SyncedVersion,
-    origin: Origin,
+    { path, version: v, origin, fresh }: PlannedPut,
     remote: () => Promise<Uint8Array>,
     attempt: number,
   ): Promise<boolean> {
     // After a refused write, hash the file again rather than trust the cache.
     const local = await this.readLocal(path, attempt === 0);
-    const base = this.syncedOf(this.files.get(path));
     if (local && local.sha256 === v.sha256) {
       this.setRecord(path, local, v);
       return true;
     }
+    let base = syncedOf(this.files.get(path));
+    // The file synced here was deleted, and this is another one. A local edit
+    // or delete of the old file says nothing about the new one.
+    if (fresh && base && local?.sha256 !== base.sha256) base = null;
     if (
       !local &&
       base &&
@@ -887,7 +927,7 @@ export class SyncEngine {
     const to = composeRenames(this.pending().renames).find(
       (r) => r.from === path,
     )?.to;
-    if (!to || this.o.isExcluded(to) || this.syncedOf(this.files.get(to))) {
+    if (!to || this.o.isExcluded(to) || syncedOf(this.files.get(to))) {
       return false;
     }
     for (let attempt = 0; ; attempt++) {
@@ -921,11 +961,10 @@ export class SyncEngine {
 
   /** A remote delete. A local edit wins and is uploaded again as a new file. */
   private async applyDelete(path: string, origin: Origin): Promise<void> {
-    if (this.o.isExcluded(path)) return;
     for (let attempt = 0; ; attempt++) {
       checkAttempts(attempt, path);
       const local = await this.readLocal(path, attempt === 0);
-      const base = this.syncedOf(this.files.get(path));
+      const base = syncedOf(this.files.get(path));
       if (!local) {
         this.removeRecord(path);
         return;
@@ -953,44 +992,77 @@ export class SyncEngine {
 
   /**
    * A remote rename. If `to` is free, it is a local rename, and a local edit
-   * of `from` moves along as an edit of `to`. Otherwise it becomes a delete
-   * of `from` and a put of its synced version at `to`, each with the usual
-   * conflict rules.
+   * of `from` moves along as an edit of `to`. If the user already made the
+   * same rename, the file at `to` is that file. Otherwise it becomes a delete
+   * of `from`, and the put that follows at `to` brings the content, each with
+   * the usual conflict rules.
    */
-  private async applyRename(
-    from: string,
-    to: string,
-    origin: Origin,
-  ): Promise<void> {
-    const synced = this.syncedOf(this.files.get(from));
-    // Without a synced version of `from` (an excluded path, say) the content
-    // for `to` is unknown here. It arrives with the file's next put.
-    if (!synced) return;
-    const moved = { ...synced, seq: origin.seq };
-    if (!this.o.isExcluded(from) && !this.o.isExcluded(to)) {
-      const local = await this.readLocal(from, true);
+  private async applyMove({ from, to, origin }: PlannedMove): Promise<void> {
+    const synced = syncedOf(this.files.get(from))!;
+    const local = await this.readLocal(from, true);
+    let moved: { file: LocalFile | null } | null = null;
+    if (!syncedOf(this.files.get(to))) {
       const target = await this.o.vault.stat(to);
-      if (
-        local &&
-        !target &&
-        !this.syncedOf(this.files.get(to)) &&
-        (await this.moveFile(from, to))
-      ) {
+      if (local && !target && (await this.moveFile(from, to))) {
         // A save just before the move moved with the file, so trust `local`
         // only if size and mtime say the content is still the one hashed.
         const st = await this.o.vault.stat(to);
-        const now =
-          st && st.size === local.size && st.mtime === local.mtime
-            ? local
-            : await this.readLocal(to, false);
-        this.removeRecord(from);
-        this.setRecord(to, now, moved);
-        if ((now?.sha256 ?? null) !== synced.sha256) this.queue.add(to);
-        return;
+        const same = st && st.size === local.size && st.mtime === local.mtime;
+        moved = { file: same ? local : await this.readLocal(to, false) };
+      } else if (!local && target) {
+        const file = await this.readLocal(to, true);
+        if (file?.sha256 === synced.sha256 || this.renamedLocally(from, to)) {
+          moved = { file };
+        }
       }
     }
+    if (!moved) {
+      await this.applyDelete(from, origin);
+      this.setMoved(to, null);
+      return;
+    }
+    this.removeRecord(from);
+    this.setRecord(to, moved.file, synced);
+    this.setMoved(to, to);
+    if (moved.file?.sha256 !== synced.sha256) this.queue.add(to);
+  }
+
+  /** Whether the user renamed `from` to `to` and it is not pushed yet. */
+  private renamedLocally(from: string, to: string): boolean {
+    return composeRenames(this.pending().renames).some(
+      (r) => r.from === from && r.to === to,
+    );
+  }
+
+  /**
+   * Files that swapped names, or moved round a longer cycle. One without a
+   * local edit is held in memory while the others move, then written to its
+   * new path. If all have local edits, one becomes a delete and a put.
+   */
+  private async applyCycle(steps: PlannedMove[]): Promise<void> {
+    let held = 0;
+    let data: Uint8Array | undefined;
+    for (const [i, { from }] of steps.entries()) {
+      const local = await this.readLocal(from, false);
+      if (local && local.sha256 === this.syncedSha256(from)) {
+        held = i;
+        data = local.data;
+        break;
+      }
+    }
+    const { from, to, origin } = steps[held]!;
+    const synced = syncedOf(this.files.get(from))!;
     await this.applyDelete(from, origin);
-    await this.applyPut(to, moved, origin);
+    this.setMoved(to, null);
+    // Each step's destination is the source of the one before it.
+    for (let i = 1; i < steps.length; i++) {
+      await this.applyMove(steps[(held + i) % steps.length]!);
+    }
+    if (!data) return;
+    const written = await this.replaceFile(to, null, data, synced.mtime);
+    if (!written) return;
+    this.setRecord(to, written, synced);
+    this.setMoved(to, to);
   }
 
   private async freeConflictPath(
@@ -1141,7 +1213,7 @@ export class SyncEngine {
   private async planChanges(group: ChangeBatch): Promise<PlannedChange[]> {
     const overlay = new Map<string, SyncedVersion | null>();
     const synced = (p: string) =>
-      overlay.has(p) ? overlay.get(p)! : this.syncedOf(this.files.get(p));
+      overlay.has(p) ? overlay.get(p)! : syncedOf(this.files.get(p));
     const locals = new Map<string, LocalFile | null>();
     const local = async (p: string) => {
       if (!locals.has(p)) locals.set(p, await this.readLocal(p, false));
@@ -1248,7 +1320,7 @@ export class SyncEngine {
           this.removeRecord(change.path);
           break;
         case "rename": {
-          const moved = this.syncedOf(this.files.get(change.from))!;
+          const moved = syncedOf(this.files.get(change.from))!;
           this.removeRecord(change.from);
           this.setRecord(change.to, local, { ...moved, seq });
           break;
@@ -1268,7 +1340,7 @@ export class SyncEngine {
     for (const path of paths) {
       const local = await this.readLocal(path, true);
       const rec = this.files.get(path);
-      const synced = this.syncedOf(rec);
+      const synced = syncedOf(rec);
       if ((local?.sha256 ?? null) !== (synced?.sha256 ?? null)) {
         this.queue.add(path);
       } else if (!local) {

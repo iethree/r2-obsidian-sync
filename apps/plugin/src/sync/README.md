@@ -10,6 +10,7 @@ and a fake server.
 | File             | What it holds                                                                        |
 | ---------------- | ------------------------------------------------------------------------------------ |
 | `engine.ts`      | `SyncEngine`: change notifications, push, pull, apply, scan                          |
+| `pull-plan.ts`   | `PullPlanner`: pending commits folded into the net change per file                   |
 | `types.ts`       | `VaultAdapter`, `IndexStore`, `Clock` and the index records                          |
 | `api.ts`         | `ApiClient`: the vault routes of §5.1                                                |
 | `http-api.ts`    | `HttpApiClient`, over an injectable transport (`requestUrl` in the plugin, or fetch) |
@@ -61,20 +62,42 @@ reused after the missing check) it uploads those chunks too and retries,
 within the same 5 attempts. A failed automatic push goes back on the queue and is
 retried after 30 s.
 
-**Pull.** A device with `lastSeq` 0 first loads the latest checkpoint, if any.
-Then it pages through `GET /commits?after=lastSeq`, checks the seqs are
-contiguous, decrypts each commit and applies it through the `VaultAdapter`.
+**Pull.** A pull plans first, then applies. Planning (`PullPlanner`) starts
+from the index, or from the latest checkpoint for a device with `lastSeq` 0.
+It pages through `GET /commits?after=lastSeq` up to the head, checks the seqs
+are contiguous, decrypts each commit and folds it into the net change per file.
+Only the files touched are kept in memory, not the commits.
 `decodeCommit` rejects a commit whose plaintext chunk list (if it has one)
 differs from the chunks its changes use, so neither a device nor the server
-can use the list to hide a chunk from GC. The
-index and `lastSeq` are written after each commit. Applying a commit twice is
-harmless, because a put whose content is already there only updates the index.
+can use the list to hide a chunk from GC.
+
+The plan is then applied through the `VaultAdapter` in three steps:
+
+1. **Deletes** of files that are gone.
+2. **Moves** of files the device has under another name. A chain of renames is
+   one move. Moves run in the order that frees each destination first. In a
+   swap, one file is held in memory while the other moves.
+3. **Puts**, one per changed file, with its final version. Only this step
+   downloads anything, and each put is independent of the others. Content
+   already at the path is not downloaded.
+
+So a version that a later commit replaces is never downloaded, and neither is
+a file that ends up deleted.
+
+**Interrupted pulls.** `lastSeq` moves only when the whole plan is applied. The
+index is saved every 32 files or 8 MiB, and when a pull fails. The next pull
+plans again from the same `lastSeq`. A record whose `syncedSeq` is after
+`lastSeq` was written by the interrupted pull, so that file is done. A file
+written but not yet in the index is recognised by its hash. A renamed file's
+version may be known only from the index, under a path the pull has changed
+since, so `SyncState.unfinished` keeps the version of every renamed file, and
+where the file is now, until the pull is done.
 
 **Behind a GC.** If GC pruned commits the device has not pulled, `GET
-/commits` answers 410 `commits_pruned`. The engine then loads the latest
-checkpoint as if it had applied the commits in between: a synced path missing
-from the checkpoint is a remote delete, and each file in it is a remote put,
-with the conflict rules below. Unpushed changes survive. The base version of a
+/commits` answers 410 `commits_pruned`. The engine then plans from the latest
+checkpoint as if it had read the commits in between: a synced path missing
+from the checkpoint is a remote delete, and each file in it that differs from
+the synced version is a remote put, with the conflict rules below. Unpushed changes survive. The base version of a
 local edit is usually gone by then, so a text edit that both sides made
 becomes a conflict copy instead of a merge. A `reloaded` event tells the UI.
 
@@ -117,8 +140,14 @@ commits, or serve a checkpoint as another seq.
 Plan §4.3. The rules apply when a remote change meets a file with a local
 change not yet pushed. A local change is a current hash that differs from
 `syncedSha256`, so this also covers the plan's `prevSha256` test: the engine
-applies every commit in order, so a remote `prevSha256` always equals the
-local `syncedSha256`, and the question is whether the local file moved on.
+folds every commit in order, so the first pending `prevSha256` always equals
+the local `syncedSha256`, and the question is whether the local file moved on.
+
+A local change meets the net remote change, not each commit. Several remote
+edits give one merge or one conflict copy, of the final version, named after
+the device that wrote it. Remote edits that cancel out leave the local change
+alone. A file deleted and then created again at the same path is a new file:
+its old version is not used as a merge base.
 
 - **Remote put, local edit, different content:** the `ConflictResolver`
   decides. The default, `mergeResolver` (`merge.ts`), does a line-based

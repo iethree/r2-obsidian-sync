@@ -36,16 +36,19 @@ interface LogSource {
 /**
  * Yields the commits after `after`, up to `upTo` if given, checking the seqs
  * are contiguous. Throws the API's 410 `commits_pruned` if GC pruned some of
- * them. Returns the head of the last page.
+ * them. Calls `onHead` with each page's head before its commits, and returns
+ * the head of the last page.
  */
 export async function* readCommits(
   src: LogSource,
   after: number,
   upTo = Number.POSITIVE_INFINITY,
+  onHead?: (head: number) => void,
 ): AsyncGenerator<LogEntry, number> {
   let last = after;
   for (;;) {
     const page = await src.api.listCommits(src.vaultId, last);
+    onHead?.(page.head);
     if (Number.isFinite(upTo) && page.head < upTo) {
       throw new ProtocolError(`head ${page.head} is below seq ${upTo}`);
     }

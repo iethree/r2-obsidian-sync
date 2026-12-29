@@ -12,6 +12,7 @@ export * from "./gc.ts";
 export * from "./http-api.ts";
 export * from "./index-store.ts";
 export * from "./merge.ts";
+export * from "./pull-plan.ts";
 export * from "./queue.ts";
 export * from "./snapshot.ts";
 export * from "./types.ts";

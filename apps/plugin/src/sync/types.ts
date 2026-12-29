@@ -86,11 +86,53 @@ export interface FileRecord {
   syncedMtime: number;
 }
 
+/** The version the server has for a record's path, or `null` if it has none. */
+export function syncedOf(rec: FileRecord | undefined): SyncedVersion | null {
+  if (!rec || rec.syncedSha256 === null) return null;
+  return {
+    seq: rec.syncedSeq,
+    sha256: rec.syncedSha256,
+    size: rec.syncedSize,
+    chunks: rec.syncedChunks,
+    mtime: rec.syncedMtime,
+  };
+}
+
+/** Where a remote change came from. */
+export interface Origin {
+  seq: number;
+  deviceId: string;
+  ts: number;
+}
+
+/** A file that pending commits rename. */
+export interface MovedFile {
+  /** Its final version. */
+  version: SyncedVersion;
+  /** Who wrote or moved it, if the log tells. */
+  origin: Origin | null;
+  /**
+   * The index path that holds the file now: its old path until it is moved,
+   * then its new one. `null`: the device has to download it.
+   */
+  from: string | null;
+}
+
+/** A pull that started changing files. Its commits are not all applied yet. */
+export interface UnfinishedPull {
+  /** The seq the pull is heading for. */
+  seq: number;
+  /** The renamed files, by final path. */
+  moved: Map<string, MovedFile>;
+}
+
 export interface SyncState {
-  /** The seq of the last commit applied locally. 0: none yet. */
+  /** Everything up to this commit is applied locally. 0: nothing yet. */
   lastSeq: number;
   /** The highest head the server has reported. Used for rollback detection. */
   highestSeq: number;
+  /** Set while a pull that renames files is being applied. */
+  unfinished?: UnfinishedPull | undefined;
 }
 
 export interface Rename {

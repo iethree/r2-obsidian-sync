@@ -118,13 +118,14 @@ A decrypted commit:
     { op: "rename", from, to, prevSha256 } ] }
 ```
 - **Push:** `POST /commits {baseSeq, payload, chunks}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries. `chunks` lists, in plaintext, exactly the chunk IDs the commit references (the server sees them as R2 keys anyway). VaultDO also requires each to be stored and not being deleted by GC, in the same transaction as the append; otherwise it returns `409 missing_chunks {ids}` and the client uploads them and retries. Readers reject a commit whose list differs from its decrypted changes.
-- **Pull:** `GET /commits?after=seq`.
+- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done.
 - **Checkpoints:** every N commits (for example 500), or when the client chooses, it uploads an encrypted full snapshot `{seq, files:{path→fileVersion}}` to R2. A new device downloads the latest checkpoint and replays the commits after it.
 - **Rollback detection:** the client stores the highest `seq` it has seen and warns if the server later reports a lower head.
 
 ### 4.2 Local state (in the plugin's IndexedDB, keyed by vault ID)
 - For each path: `{sha256, size, mtime, syncedSeq, syncedSha256}`.
 - The pending-change queue, the device ID, and the last `seq` seen.
+- While a pull that renames files is being applied: the final version of each renamed file and where the file is now, so that an interrupted pull can resume.
 
 ### 4.3 Conflicts
 A remote change conflicts when its `prevSha256` differs from the local `syncedSha256` **and** the file also has a local change not yet pushed.
