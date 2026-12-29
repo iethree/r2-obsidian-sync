@@ -11,9 +11,9 @@ import { IDBFactory } from "fake-indexeddb";
 import type { ApiClient } from "./api.ts";
 import { sha256Hex } from "./codec.ts";
 import { keepBothResolver } from "./conflict.ts";
-import { planGc, runGc } from "./gc.ts";
 import { IndexedDbIndexStore, MemoryIndexStore } from "./index-store.ts";
 import { packBase, unpackBase } from "./merge-bases.ts";
+import { cleanUp } from "./testing/cleanup.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
 import { FakeServer } from "./testing/fake-server.ts";
 import { ManualClock } from "./testing/manual-clock.ts";
@@ -66,10 +66,7 @@ async function twoDevices(
 
 /** Leaves only the latest version of each file on the server. */
 async function keepLatestOnly(): Promise<void> {
-  const o = { api: server.client("device-G0000"), keys, vaultId };
-  const later = clock.now() + 2 * 24 * 60 * 60 * 1000;
-  const plan = await planGc(o, { mode: "days", days: 1 }, later);
-  await runGc(o, plan, server.adminSecret);
+  await cleanUp(server, vaultId, keys);
 }
 
 async function expectMerged(d: TestDevice, path: string, text: string) {

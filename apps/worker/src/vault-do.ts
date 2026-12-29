@@ -5,6 +5,7 @@
 
 import type {
   CheckpointInfo,
+  CleanupStatusResponse,
   HeadMessage,
   ListCommitsQuery,
   ListCommitsResponse,
@@ -20,6 +21,7 @@ import {
   VaultService,
   type ChunkClasses,
   type ChunkDeletePlan,
+  type ChunkUse,
   type PruneResult,
   type RecordChunkResult,
   type PushCommitResult,
@@ -110,8 +112,14 @@ export class VaultDO extends DurableObject<Env> implements VaultApi {
   latestCheckpoint(): Promise<CheckpointInfo | null> {
     return this.#vault.latestCheckpoint();
   }
-  prune(before: number): Promise<PruneResult | null> {
-    return this.#vault.prune(before);
+  prune(before: number, limit: number): Promise<PruneResult | null> {
+    return this.#vault.prune(before, limit);
+  }
+  cleanupStatus(): Promise<CleanupStatusResponse> {
+    return this.#vault.cleanupStatus();
+  }
+  finishCleanup(seq: number, left: boolean): Promise<boolean> {
+    return this.#vault.finishCleanup(seq, left);
   }
   classifyChunks(ids: string[]): Promise<ChunkClasses> {
     return this.#vault.classifyChunks(ids);
@@ -122,10 +130,13 @@ export class VaultDO extends DurableObject<Env> implements VaultApi {
   recordChunk(id: string, generation?: number): Promise<RecordChunkResult> {
     return this.#vault.recordChunk(id, generation);
   }
-  beginChunkDelete(ids: string[], head?: number): Promise<ChunkDeletePlan> {
-    return this.#vault.beginChunkDelete(ids, head);
+  chunkUses(ids: string[]): Promise<ChunkUse[]> {
+    return this.#vault.chunkUses(ids);
   }
-  finishChunkDelete(ids: string[]): Promise<void> {
-    return this.#vault.finishChunkDelete(ids);
+  beginChunkDelete(ids: string[], seq: number): Promise<ChunkDeletePlan> {
+    return this.#vault.beginChunkDelete(ids, seq);
+  }
+  finishChunkDelete(ids: string[], generation: number): Promise<void> {
+    return this.#vault.finishChunkDelete(ids, generation);
   }
 }

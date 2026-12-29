@@ -21,6 +21,7 @@ describe("routes", () => {
     expect(routes.device(deviceId)).toBe(`/v1/devices/${deviceId}`);
     expect(routes.vaults()).toBe("/v1/vaults");
     const v = `/v1/vaults/${vaultId}`;
+    expect(routes.chunks(vaultId)).toBe(`${v}/chunks`);
     expect(routes.missingChunks(vaultId)).toBe(`${v}/chunks/missing`);
     expect(routes.chunkBatch(vaultId)).toBe(`${v}/chunks/batch`);
     expect(routes.chunk(vaultId, chunkA)).toBe(`${v}/chunks/${chunkA}`);
@@ -29,6 +30,7 @@ describe("routes", () => {
     expect(routes.latestCheckpoint(vaultId)).toBe(`${v}/checkpoints/latest`);
     expect(routes.checkpoint(vaultId, 500)).toBe(`${v}/checkpoints/500`);
     expect(routes.ws(vaultId)).toBe(`${v}/ws`);
+    expect(routes.cleanup(vaultId)).toBe(`${v}/cleanup`);
     expect(routes.gc(vaultId)).toBe(`${v}/gc`);
   });
 

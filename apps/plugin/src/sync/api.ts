@@ -4,8 +4,10 @@
 import type {
   CheckpointInfo,
   ChunkBatch,
+  CleanupStatusResponse,
   GcRequest,
   GcResponse,
+  ListChunksResponse,
   ListCommitsResponse,
   PushCommitRequest,
   PutChunkResponse,
@@ -65,21 +67,19 @@ export interface ApiClient {
 }
 
 /**
- * The routes garbage collection needs on top of {@link ApiClient} (plan §4.4).
- * Only `gc.ts` uses them.
+ * The routes cleanup needs on top of {@link ApiClient} (plan §4.4). Only
+ * `cleanup.ts` and `auto-cleanup.ts` use them.
  */
-export interface GcApiClient extends ApiClient {
-  /** `GET /v1/vaults/:v/checkpoints`: every stored checkpoint, oldest first. */
-  listCheckpoints(vaultId: string): Promise<CheckpointInfo[]>;
-  /**
-   * `POST /v1/vaults/:v/gc` with the admin secret. At most
-   * `MAX_IDS_PER_REQUEST` chunk IDs; `pruneBefore` must be the seq of a
-   * stored checkpoint (otherwise 409 `no_checkpoint`).
-   */
+export interface CleanupApiClient extends ApiClient {
+  /** `GET /v1/vaults/:v/cleanup`. */
+  cleanupStatus(vaultId: string): Promise<CleanupStatusResponse>;
+  /** `GET /v1/vaults/:v/chunks`: a page of the stored chunks. */
+  listChunks(vaultId: string, cursor?: string): Promise<ListChunksResponse>;
+  /** `POST /v1/vaults/:v/gc`, with a proof under the management key. */
   gc(
     vaultId: string,
     request: GcRequest,
-    adminSecret: string,
+    managementKey: Uint8Array,
   ): Promise<GcResponse>;
 }
 
@@ -115,4 +115,24 @@ export function isCommitsPruned(e: unknown): boolean {
 export function isBatchUnsupported(e: unknown): boolean {
   if (!(e instanceof ApiError)) return false;
   return e.status === 405 || (e.status === 404 && e.code !== "vault_not_found");
+}
+
+/** True for the 404 of a chunk or checkpoint the server does not have. */
+export function isNotFound(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 404 && e.code === "not_found";
+}
+
+/**
+ * The content of a file's version is not on the server. Usually the version
+ * was replaced and cleaned up while a pull was downloading it.
+ */
+export class MissingContentError extends ApiError {
+  constructor(path: string, seq: number) {
+    super(
+      404,
+      "not_found",
+      `the server lost the content of ${path} (the version from change ${seq})`,
+    );
+    this.name = "MissingContentError";
+  }
 }

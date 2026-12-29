@@ -13,8 +13,9 @@ Cloudflare account.
 - Syncs in both directions between desktop, iOS and Android, a few seconds
   after you stop typing. Obsidian has to be open.
 - Handles several vaults under one account, each with its own key.
-- Gives you only the latest version of each file. There is no version history: a
-  deleted or overwritten file **can't be recovered from the server**. Obsidian's
+- Keeps only the latest version of each file. There is no version history: old
+  versions are removed from the server automatically, and a deleted or
+  overwritten file **can't be recovered from it**. Obsidian's
   own trash and its File recovery core plugin are the only fallback. See
   [Deleted and overwritten files](docs/install.md#deleted-and-overwritten-files).
 - Merges edits to the same text file from two devices. If it can't merge them,

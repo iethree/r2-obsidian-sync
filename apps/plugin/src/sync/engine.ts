@@ -21,7 +21,12 @@ import {
   MAX_BATCH_IDS,
   MAX_IDS_PER_REQUEST,
 } from "@privatesync/protocol";
-import { type ApiClient, isCommitsPruned } from "./api.ts";
+import {
+  type ApiClient,
+  isCommitsPruned,
+  isNotFound,
+  MissingContentError,
+} from "./api.ts";
 import {
   CheckpointWriter,
   DEFAULT_CHECKPOINT_INTERVAL,
@@ -142,7 +147,7 @@ export type SyncEvent =
   /** This device uploaded the checkpoint at `seq`. */
   | { type: "checkpoint"; seq: number }
   /**
-   * GC pruned commits this device had not pulled yet, so it caught up from
+   * Cleanup pruned commits this device had not pulled yet, so it caught up from
    * the checkpoint at `seq` instead (after being at `fromSeq`).
    */
   | { type: "reloaded"; seq: number; fromSeq: number }
@@ -184,6 +189,13 @@ const FILES_PER_DOWNLOAD_SLOT = MAX_BATCH_IDS;
 const FILL_FILES = 32;
 const FILL_BYTES = 4 * 1024 * 1024;
 
+/**
+ * How many plans a pull makes at most. It plans again when a version it was
+ * downloading has been replaced and cleaned up, so each plan needs a cleanup
+ * during the one before it.
+ */
+const MAX_PULL_PLANS = 5;
+
 /** Thrown when applying a put turns out to need its content. */
 class ContentNeeded extends Error {}
 
@@ -206,6 +218,17 @@ function checkAttempts(attempt: number, path: string): void {
   if (attempt >= MAX_GUARD_ATTEMPTS) {
     throw new SyncError(`${path} kept changing while it was being synced`);
   }
+}
+
+/** What a device that has caught up knows about the server's files. */
+export interface SyncedState {
+  /** The seq of the last commit applied, which is the head it last saw. */
+  seq: number;
+  /**
+   * The index. Paths the device excludes, now or in the past, may be missing
+   * or have an old version.
+   */
+  files: readonly FileRecord[];
 }
 
 export class SyncEngine {
@@ -314,6 +337,25 @@ export class SyncEngine {
   /** The SHA-256 of the server's version of `path`, or `null` if it has none. */
   syncedSha256(path: string): string | null {
     return this.files.get(path)?.syncedSha256 ?? null;
+  }
+
+  /**
+   * What cleanup may rely on (cleanup.ts), or `null` if this device is not
+   * ready for one: it has an unfinished pull, knows of commits it has not
+   * applied, stopped after a rollback, or still has merge bases to store.
+   */
+  syncedState(): Promise<SyncedState | null> {
+    return this.mutex.run(async () => {
+      const { lastSeq, highestSeq, unfinished } = this.state;
+      const ready =
+        !this.closed &&
+        !this.halted &&
+        !unfinished &&
+        lastSeq > 0 &&
+        lastSeq === highestSeq &&
+        this.bases.toFill().length === 0;
+      return ready ? { seq: lastSeq, files: [...this.files.values()] } : null;
+    });
   }
 
   on(listener: (event: SyncEvent) => void): () => void {
@@ -735,6 +777,17 @@ export class SyncEngine {
     return data;
   }
 
+  private async downloadPut(
+    { path, version }: PlannedPut,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> {
+    try {
+      return await this.download(version, signal);
+    } catch (e) {
+      throw isNotFound(e) ? new MissingContentError(path, version.seq) : e;
+    }
+  }
+
   private version(v: SyncedVersion): ConflictVersion {
     return {
       sha256: v.sha256,
@@ -760,12 +813,30 @@ export class SyncEngine {
    * apply it. `lastSeq` moves only once all of it is applied. A pull that
    * fails or is killed before that is planned again from the same `lastSeq`,
    * and files it already wrote are recognised (see pull-plan.ts).
+   *
+   * The server keeps only the newest version of a file, so one the plan needs
+   * can be gone by the time it is downloaded. Then the pull plans again, from
+   * the newest state. If there is nothing newer, the content is really lost.
    */
   private async pullLocked(): Promise<void> {
     const fromSeq = this.state.lastSeq;
-    const { planner, reloaded } = await this.planPull();
-    const plan = planner.finish();
-    await this.applyPlan(plan);
+    let { planner, reloaded } = await this.planPull();
+    let plan = planner.finish();
+    for (let plans = 1; ; plans++) {
+      try {
+        await this.applyPlan(plan);
+        break;
+      } catch (e) {
+        if (!(e instanceof MissingContentError) || plans >= MAX_PULL_PLANS) {
+          throw e;
+        }
+        const { seq } = plan;
+        const again = await this.planPull();
+        plan = again.planner.finish();
+        reloaded = again.reloaded ?? reloaded;
+        if (plan.seq <= seq) throw e;
+      }
+    }
     this.state = {
       lastSeq: plan.seq,
       highestSeq: Math.max(this.state.highestSeq, plan.seq),
@@ -821,13 +892,23 @@ export class SyncEngine {
 
   /** A plan starting from the latest checkpoint, if it is later than `after`. */
   private async planFromCheckpoint(after: number): Promise<PullPlanner | null> {
-    const info = await this.o.api.latestCheckpoint(this.o.vaultId);
-    if (!info || info.seq <= after) return null;
-    return new PullPlanner({
-      ...this.plannerOptions(),
-      seq: info.seq,
-      checkpoint: await fetchCheckpoint(this.o, info.seq),
-    });
+    let gone = -1;
+    for (;;) {
+      const info = await this.o.api.latestCheckpoint(this.o.vaultId);
+      if (!info || info.seq <= after) return null;
+      try {
+        return new PullPlanner({
+          ...this.plannerOptions(),
+          seq: info.seq,
+          checkpoint: await fetchCheckpoint(this.o, info.seq),
+        });
+      } catch (e) {
+        // A cleanup replaced it with a newer one in between. If there is no
+        // newer one, it is lost.
+        if (!isNotFound(e) || info.seq <= gone) throw e;
+        gone = info.seq;
+      }
+    }
   }
 
   private plannerOptions() {
@@ -928,7 +1009,7 @@ export class SyncEngine {
             if (!(e instanceof ContentNeeded)) throw e;
           }
           const done = memory.run(downloadBytes(put.version), async () => {
-            const data = this.download(put.version, signal);
+            const data = this.downloadPut(put, signal);
             settled();
             return apply(put, await data);
           });

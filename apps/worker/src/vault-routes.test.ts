@@ -1,17 +1,22 @@
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
-  ADMIN_SECRET_HEADER,
+  CleanupStatusResponse,
   CommitConflictResponse,
   CommitMissingChunksResponse,
   ErrorResponse,
+  type GcRequest,
   GcResponse,
+  LEFTOVER_CHUNK_MIN_AGE_MS,
   LatestCheckpointResponse,
   ListCheckpointsResponse,
+  ListChunksResponse,
   ListCommitsResponse,
   MAX_BATCH_BYTES,
   MAX_BATCH_IDS,
   MAX_CHUNK_OBJECT_BYTES,
+  MANAGEMENT_PROOF_HEADER,
   MAX_COMMIT_REQUEST_BYTES,
+  MAX_PRUNE_COMMITS,
   MissingChunksResponse,
   PushCommitResponse,
   PutCheckpointResponse,
@@ -24,11 +29,15 @@ import {
   wsProtocols,
 } from "@privatesync/protocol";
 import { handleRequest } from "./app.ts";
+import { STALE_DELETE_MS } from "./vault.ts";
 import { MAX_R2_HEADS } from "./vault-routes.ts";
 import { keyring, vaultRecord } from "./fixtures.test-helpers.ts";
 import {
   MANAGEMENT_KEY,
+  managementProof,
   managementRequest,
+  NEXT_MANAGEMENT_KEY,
+  type ProofOptions,
 } from "./management.test-helpers.ts";
 import { MemoryBucket } from "./memory-bucket.test-helpers.ts";
 import { testServices, type TestServices } from "./services.test-helpers.ts";
@@ -148,11 +157,56 @@ async function pushN(n: number) {
   }
 }
 
-function gc(body: unknown, adminSecret: string | null = ADMIN_SECRET) {
+/** Gives the account a management key, as setup on a device does. */
+async function setUpManagement() {
+  const result = await services.account.putKeyring(
+    { expectedVersion: 0, keyring: keyring(), managementKey: MANAGEMENT_KEY },
+    managementRequest(clock, "PUT", "/v1/keyring"),
+  );
+  expect(result.ok).toBe(true);
+}
+
+/** A `POST gc` with a management proof, made as the plugin makes it. */
+function gc(body: GcRequest, proof: Partial<ProofOptions> = {}) {
   return call("POST", routes.gc(VAULT), {
     json: body,
-    headers: adminSecret === null ? {} : { [ADMIN_SECRET_HEADER]: adminSecret },
+    headers: {
+      [MANAGEMENT_PROOF_HEADER]: managementProof(
+        "POST",
+        routes.gc(VAULT),
+        JSON.stringify(body),
+        { timestamp: clock.now(), ...proof },
+      ),
+    },
   });
+}
+
+async function gcOk(body: GcRequest): Promise<GcResponse> {
+  const response = await gc(body);
+  expect(response.status).toBe(200);
+  return GcResponse.parse(await response.json());
+}
+
+/** Prunes the log to its head, as cleanup does before it deletes chunks. */
+async function pruneToHead(): Promise<number> {
+  const { head } = await services.vault(VAULT).state();
+  await putCheckpoint(head);
+  await gcOk({ step: "prune", seq: head });
+  return head;
+}
+
+/** Marks a chunk nothing uses `deleting`, as a GC in progress does. */
+async function markDeleting(id: string) {
+  const vault = services.vault(VAULT);
+  await pushListing([]);
+  const { head } = await vault.state();
+  await vault.recordCheckpoint(head, 1);
+  await vault.prune(head, 10);
+  clock.advance(LEFTOVER_CHUNK_MIN_AGE_MS);
+  const plan = await vault.beginChunkDelete([id], head);
+  if (!plan.ok) throw new Error(plan.reason);
+  expect(plan.delete).toEqual([id]);
+  return plan;
 }
 
 async function putCheckpoint(seq: number, bytes = `checkpoint ${seq}`) {
@@ -171,6 +225,8 @@ const vaultRoutes: [string, string][] = [
   ["PUT", routes.checkpoint(VAULT, 0)],
   ["GET", routes.checkpoint(VAULT, 0)],
   ["GET", routes.ws(VAULT)],
+  ["GET", routes.chunks(VAULT)],
+  ["GET", routes.cleanup(VAULT)],
   ["POST", routes.gc(VAULT)],
 ];
 
@@ -191,9 +247,7 @@ describe("access", () => {
   test.each(vaultRoutes)(
     "%s %s needs a vault in the registry",
     async (method, path) => {
-      const response = await call(method, path.replace(VAULT, OTHER_VAULT), {
-        headers: { [ADMIN_SECRET_HEADER]: ADMIN_SECRET },
-      });
+      const response = await call(method, path.replace(VAULT, OTHER_VAULT));
       await expectError(response, 404, "vault_not_found");
       expect(services.vaults.has(OTHER_VAULT)).toBe(false);
     },
@@ -429,30 +483,36 @@ describe("chunks", () => {
   test("missing counts chunks GC is deleting or deleted", async () => {
     await putChunk(CHUNK_A);
     await putChunk(CHUNK_B);
-    await services.vault(VAULT).beginChunkDelete([CHUNK_A]);
+    const { generation } = await markDeleting(CHUNK_A);
     expect(await missingChunks([CHUNK_A, CHUNK_B])).toEqual([CHUNK_A]);
-    await services.vault(VAULT).finishChunkDelete([CHUNK_A]);
+    await services.vault(VAULT).finishChunkDelete([CHUNK_A], generation);
     // Its object is still in R2 here, yet it counts as missing.
     expect(await missingChunks([CHUNK_A, CHUNK_B])).toEqual([CHUNK_A]);
   });
 
   test("a PUT while GC deletes the chunk gets 503 chunk_busy", async () => {
     await putChunk(CHUNK_A);
-    await services.vault(VAULT).beginChunkDelete([CHUNK_A]);
+    await markDeleting(CHUNK_A);
     const response = await putChunk(CHUNK_A);
     await expectError(response, 503, "chunk_busy");
     expect(response.headers.get("Retry-After")).toBe("1");
   });
 
   test("a PUT that raced a GC's delete writes the chunk again", async () => {
+    await setUpManagement();
     await putChunk(CHUNK_A);
+    await pushListing([CHUNK_A]);
+    await pushListing([]);
+    const seq = await pruneToHead();
     // The PUT's write finds the object, then GC deletes it before the PUT
     // records the chunk.
     let raced = false;
     services.bucket.afterPut = async () => {
       if (raced) return;
       raced = true;
-      expect((await gc({ chunks: [CHUNK_A] })).status).toBe(200);
+      expect(
+        await gcOk({ step: "delete", seq, chunks: [CHUNK_A] }),
+      ).toMatchObject({ deleted: 1 });
     };
     const response = await putChunk(CHUNK_A);
     expect(response.status).toBe(201);
@@ -805,104 +865,305 @@ describe("WebSocket", () => {
   });
 });
 
+describe("chunk listing", () => {
+  async function list(cursor?: string) {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    const response = await call("GET", routes.chunks(VAULT) + query);
+    expect(response.status).toBe(200);
+    return ListChunksResponse.parse(await response.json());
+  }
+
+  test("gives each chunk's age, last use and state", async () => {
+    expect(await list()).toEqual({ chunks: [], cursor: null });
+    await setUpManagement();
+    await putChunk(CHUNK_A);
+    clock.advance(1000);
+    await putChunk(CHUNK_B);
+    await pushListing([CHUNK_B]);
+    await storeRaw(CHUNK_C);
+    clock.advance(10);
+    expect(await list()).toEqual({
+      chunks: [
+        { id: CHUNK_A, ageMs: 1010, refSeq: 0, deleting: false },
+        { id: CHUNK_B, ageMs: 10, refSeq: 1, deleting: false },
+        { id: CHUNK_C, ageMs: 10, refSeq: 0, deleting: false },
+      ],
+      cursor: null,
+    });
+
+    // A chunk whose delete failed half way is still there, but not usable.
+    await pushListing([]);
+    const seq = await pruneToHead();
+    await services.vault(VAULT).beginChunkDelete([CHUNK_B], seq);
+    expect((await list()).chunks[1]).toMatchObject({
+      id: CHUNK_B,
+      deleting: true,
+    });
+  });
+
+  test("pages, and lists only this vault's chunks", async () => {
+    services.bucket = new MemoryBucket(2);
+    await services.account.createVault(vaultRecord(OTHER_VAULT), deviceId);
+    await call("PUT", routes.chunk(OTHER_VAULT, CHUNK_A), { bytes: "x" });
+    const ids = Array.from({ length: 5 }, (_, i) => chunkIdOf(i));
+    for (const id of ids) await putChunk(id);
+    await pushN(1);
+    await putCheckpoint(1);
+    const got: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await list(cursor);
+      got.push(...page.chunks.map((c) => c.id));
+      cursor = page.cursor ?? undefined;
+      pages++;
+    } while (cursor);
+    expect(got.sort()).toEqual(ids.sort());
+    expect(pages).toBe(3);
+  });
+});
+
 describe("GC", () => {
-  test("needs the admin secret as well as a device token", async () => {
+  beforeEach(setUpManagement);
+
+  const prune1: GcRequest = { step: "prune", seq: 1 };
+
+  test("a device token alone deletes nothing, nor does the admin secret", async () => {
+    await pushN(2);
+    await putCheckpoint(1);
     await expectError(
-      await gc({ chunks: [CHUNK_A] }, null),
+      await call("POST", routes.gc(VAULT), { json: prune1 }),
       403,
-      "invalid_admin_secret",
+      "management_proof_required",
+    );
+    // What an old plugin sends: refused with words that say what to do.
+    const old = await call("POST", routes.gc(VAULT), {
+      json: { chunks: [CHUNK_A], pruneBefore: 1, head: 2 },
+      headers: { "X-R2OS-Admin-Secret": ADMIN_SECRET },
+    });
+    expect(old.status).toBe(403);
+    const { error } = ErrorResponse.parse(await old.json());
+    expect(error.code).toBe("management_proof_required");
+    expect(error.message).toContain("Update the PrivateSync plugin");
+    expect((await services.vault(VAULT).state()).prunedBefore).toBe(0);
+  });
+
+  test("a proof without a device token is refused", async () => {
+    const body = JSON.stringify(prune1);
+    const response = await call("POST", routes.gc(VAULT), {
+      token: null,
+      json: prune1,
+      headers: {
+        [MANAGEMENT_PROOF_HEADER]: managementProof(
+          "POST",
+          routes.gc(VAULT),
+          body,
+          { timestamp: clock.now() },
+        ),
+      },
+    });
+    await expectError(response, 401, "unauthorized");
+  });
+
+  test("the proof must fit the key, the time and the request, once", async () => {
+    await pushN(2);
+    await putCheckpoint(1);
+    await putCheckpoint(2);
+    await expectError(
+      await gc(prune1, { key: NEXT_MANAGEMENT_KEY }),
+      403,
+      "invalid_management_proof",
     );
     await expectError(
-      await gc({ chunks: [CHUNK_A] }, ADMIN_SECRET + "!"),
+      await gc(prune1, { timestamp: clock.now() - 60 * 60 * 1000 }),
       403,
-      "invalid_admin_secret",
+      "management_proof_expired",
     );
+    // A proof for another body, another path or another vault.
+    const others: [string, string][] = [
+      [routes.gc(VAULT), JSON.stringify({ step: "prune", seq: 2 })],
+      [routes.keyring(), JSON.stringify(prune1)],
+      [routes.gc(OTHER_VAULT), JSON.stringify(prune1)],
+    ];
+    for (const [path, body] of others) {
+      const response = await call("POST", routes.gc(VAULT), {
+        json: prune1,
+        headers: {
+          [MANAGEMENT_PROOF_HEADER]: managementProof("POST", path, body, {
+            timestamp: clock.now(),
+          }),
+        },
+      });
+      await expectError(response, 403, "invalid_management_proof");
+    }
+    expect((await services.vault(VAULT).state()).prunedBefore).toBe(0);
+
+    const nonce = "A".repeat(22);
+    expect((await gc(prune1, { nonce })).status).toBe(200);
     await expectError(
-      await call("POST", routes.gc(VAULT), {
-        token: null,
-        json: { chunks: [CHUNK_A] },
-        headers: { [ADMIN_SECRET_HEADER]: ADMIN_SECRET },
-      }),
-      401,
-      "unauthorized",
+      await gc(prune1, { nonce }),
+      403,
+      "management_proof_replayed",
     );
   });
 
-  test("fails closed when ADMIN_SECRET is unset", async () => {
-    services.adminSecret = undefined;
-    await expectError(
-      await gc({ chunks: [CHUNK_A] }, ""),
-      500,
-      "misconfigured",
-    );
+  test("an account with no management key is told to set one up", async () => {
+    services = testServices(clock, ADMIN_SECRET);
+    ({ deviceId, deviceToken: token } =
+      await services.account.enrollWithAdminSecret());
+    await services.account.createVault(vaultRecord(VAULT), deviceId);
+    await expectError(await gc(prune1), 403, "management_not_set_up");
   });
 
-  test("checks the admin secret before reading the body", async () => {
+  test("the proof is checked before the body is parsed", async () => {
     const response = await call("POST", routes.gc(VAULT), {
       bytes: "{not json",
+      headers: { [MANAGEMENT_PROOF_HEADER]: "1.a.b" },
     });
-    await expectError(response, 403, "invalid_admin_secret");
+    await expectError(response, 403, "invalid_management_proof");
   });
 
-  test("deletes the listed chunks and counts those that existed", async () => {
-    await call("PUT", routes.chunk(VAULT, CHUNK_A), { bytes: "a" });
-    await call("PUT", routes.chunk(VAULT, CHUNK_B), { bytes: "b" });
-    const response = await gc({ chunks: [CHUNK_A, CHUNK_C, CHUNK_A] });
-    expect(response.status).toBe(200);
-    expect(GcResponse.parse(await response.json())).toEqual({
-      deleted: 1,
-      kept: 0,
-      prunedCommits: 0,
-      prunedCheckpoints: 0,
-    });
-    const missing = await call("POST", routes.missingChunks(VAULT), {
-      json: { ids: [CHUNK_A, CHUNK_B] },
-    });
-    expect(MissingChunksResponse.parse(await missing.json())).toEqual({
-      missing: [CHUNK_A],
-    });
-  });
-
-  test("keeps chunks that a commit after the given head lists", async () => {
-    await putChunk(CHUNK_A);
-    await putChunk(CHUNK_B);
-    expect((await pushListing([CHUNK_A])).status).toBe(201);
-    let response = await gc({ chunks: [CHUNK_A, CHUNK_B], head: 0 });
-    expect(GcResponse.parse(await response.json())).toEqual({
+  test("deletes chunks nothing uses, with one R2 call and no heads", async () => {
+    for (const id of [CHUNK_A, CHUNK_B, CHUNK_C]) await putChunk(id);
+    await pushListing([CHUNK_A, CHUNK_B]);
+    await pushListing([CHUNK_B]);
+    const seq = await pruneToHead();
+    services.bucket.headKeys.length = 0;
+    // C is an upload no commit lists yet.
+    expect(
+      await gcOk({ step: "delete", seq, chunks: [CHUNK_A, CHUNK_C, CHUNK_A] }),
+    ).toEqual({
       deleted: 1,
       kept: 1,
       prunedCommits: 0,
       prunedCheckpoints: 0,
+      more: false,
     });
-    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
-    response = await gc({ chunks: [CHUNK_A], head: 1 });
-    expect(GcResponse.parse(await response.json()).deleted).toBe(1);
-    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(false);
+    expect(services.bucket.headKeys).toEqual([]);
+    expect(await missingChunks([CHUNK_A, CHUNK_B, CHUNK_C])).toEqual([CHUNK_A]);
+
+    clock.advance(LEFTOVER_CHUNK_MIN_AGE_MS);
+    expect(
+      await gcOk({ step: "delete", seq, chunks: [CHUNK_C] }),
+    ).toMatchObject({ deleted: 1, kept: 0 });
   });
 
-  test("heads only the listed chunks the registry does not know", async () => {
+  test("keeps chunks that a commit after the seq lists", async () => {
     await putChunk(CHUNK_A);
-    await storeRaw(CHUNK_B);
-    services.bucket.headKeys.length = 0;
-    const response = await gc({ chunks: [CHUNK_A, CHUNK_B, CHUNK_C] });
-    expect(GcResponse.parse(await response.json()).deleted).toBe(2);
-    expect(services.bucket.headKeys).toEqual([
-      chunkKey(VAULT, CHUNK_B),
-      chunkKey(VAULT, CHUNK_C),
-    ]);
+    await pushListing([CHUNK_A]);
+    await pushListing([]);
+    const seq = await pruneToHead();
+    // Another device uses A again before the delete.
+    await pushListing([CHUNK_A]);
+    expect(
+      await gcOk({ step: "delete", seq, chunks: [CHUNK_A] }),
+    ).toMatchObject({ deleted: 0, kept: 1 });
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
   });
 
   test("a GC between a device's missing check and its commit gets the chunk re-uploaded", async () => {
     await putChunk(CHUNK_A);
     expect((await pushListing([CHUNK_A])).status).toBe(201);
+    await pushListing([]);
+    const seq = await pruneToHead();
     // Another device reuses A: the server has it, so it skips the upload...
     expect(await missingChunks([CHUNK_A])).toEqual([]);
-    // ...GC, which read the log up to seq 1, deletes A meanwhile...
-    expect((await gc({ chunks: [CHUNK_A], head: 1 })).status).toBe(200);
+    // ...GC deletes A meanwhile...
+    await gcOk({ step: "delete", seq, chunks: [CHUNK_A] });
     // ...and the commit is refused instead of pointing at nothing.
     await expectMissingChunks(await pushListing([CHUNK_A], "BBBB"), [CHUNK_A]);
     expect(await putChunk(CHUNK_A)).toHaveProperty("status", 201);
     expect((await pushListing([CHUNK_A], "BBBB")).status).toBe(201);
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
+  });
+
+  test("chunks wait until the log is pruned to exactly the seq", async () => {
+    await putChunk(CHUNK_A);
+    await pushListing([CHUNK_A]);
+    await pushListing([]);
+    await putCheckpoint(2);
+    const request: GcRequest = { step: "delete", seq: 2, chunks: [CHUNK_A] };
+    await expectError(await gc(request), 409, "not_pruned");
+    await expectError(
+      await gc({ step: "finish", seq: 2, left: false }),
+      409,
+      "not_pruned",
+    );
+    await pushN(1);
+    await pruneToHead();
+    // Another device has gone further.
+    await expectError(await gc(request), 409, "not_pruned");
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
+  });
+
+  test("a later commit without a chunk list stops the deletes", async () => {
+    await putChunk(CHUNK_A);
+    await pushListing([CHUNK_A]);
+    await pushListing([]);
+    const seq = await pruneToHead();
+    await pushN(1); // from a plugin too old to list its chunks
+    await expectError(
+      await gc({ step: "delete", seq, chunks: [CHUNK_A] }),
+      409,
+      "unlisted_chunks",
+    );
+    expect(services.bucket.deletedKeys).toEqual([]);
+
+    // Once chunks have been deleted, such a commit is refused instead.
+    const next = await pruneToHead();
+    await gcOk({ step: "delete", seq: next, chunks: [CHUNK_A] });
+    await expectError(await push(next), 400, "chunk_list_required");
+    expect((await pushListing([])).status).toBe(201);
+  });
+
+  test("a failed R2 delete leaves the chunks marked, and can be repeated", async () => {
+    await putChunk(CHUNK_A);
+    await pushListing([CHUNK_A]);
+    await pushListing([]);
+    const seq = await pruneToHead();
+    const request: GcRequest = { step: "delete", seq, chunks: [CHUNK_A] };
+    services.bucket.beforeDelete = async () => {
+      throw new Error("R2 is down");
+    };
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expectError(await gc(request), 500, "internal");
+    } finally {
+      log.mockRestore();
+    }
+    services.bucket.beforeDelete = undefined;
+    // R2 may still act on it: no commit may use the chunk, and no PUT may
+    // take it for stored.
+    await expectMissingChunks(await pushListing([CHUNK_A]), [CHUNK_A]);
+    await expectError(await putChunk(CHUNK_A), 503, "chunk_busy");
+    expect(await gcOk(request)).toMatchObject({ deleted: 0, kept: 1 });
+    clock.advance(STALE_DELETE_MS + 1);
+    expect(await gcOk(request)).toMatchObject({ deleted: 1, kept: 0 });
+    expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(false);
+  });
+
+  test("two GCs at once: a chunk uploaded again after one is not lost to the other", async () => {
+    await putChunk(CHUNK_A);
+    await pushListing([CHUNK_A]);
+    await pushListing([]);
+    const seq = await pruneToHead();
+    const request: GcRequest = { step: "delete", seq, chunks: [CHUNK_A] };
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    services.bucket.beforeDelete = async () => {
+      reached.resolve();
+      await gate.promise;
+    };
+    const slow = gc(request);
+    await reached.promise;
+    services.bucket.beforeDelete = undefined;
+    // The second one leaves the chunk to the first, so a PUT still waits.
+    expect(await gcOk(request)).toMatchObject({ deleted: 0, kept: 1 });
+    await expectError(await putChunk(CHUNK_A), 503, "chunk_busy");
+    gate.resolve();
+    expect((await slow).status).toBe(200);
+    expect((await putChunk(CHUNK_A)).status).toBe(201);
+    expect((await pushListing([CHUNK_A])).status).toBe(201);
     expect(services.bucket.objects.has(chunkKey(VAULT, CHUNK_A))).toBe(true);
   });
 
@@ -921,12 +1182,12 @@ describe("GC", () => {
       },
     );
 
-    const response = await gc({ pruneBefore: 4 });
-    expect(GcResponse.parse(await response.json())).toEqual({
+    expect(await gcOk({ step: "prune", seq: 4 })).toEqual({
       deleted: 0,
       kept: 0,
       prunedCommits: 3,
       prunedCheckpoints: 1,
+      more: false,
     });
     expect([...services.bucket.objects.keys()].sort()).toEqual([
       checkpointKey(VAULT, 4),
@@ -951,22 +1212,46 @@ describe("GC", () => {
     await expectError(await putCheckpoint(3), 410, "seq_pruned");
   });
 
+  test("prunes a long log in batches", async () => {
+    const vault = services.vault(VAULT);
+    for (let seq = 0; seq < MAX_PRUNE_COMMITS + 5; seq++) {
+      await vault.pushCommit(deviceId, { baseSeq: seq, payload: "AAAA" });
+    }
+    const seq = MAX_PRUNE_COMMITS + 5;
+    await putCheckpoint(seq);
+    expect(await gcOk({ step: "prune", seq })).toMatchObject({
+      prunedCommits: MAX_PRUNE_COMMITS,
+      more: true,
+    });
+    expect(await gcOk({ step: "prune", seq })).toMatchObject({
+      prunedCommits: 4,
+      more: false,
+    });
+  });
+
   test("pruning pages through many checkpoint objects", async () => {
     services.bucket = new MemoryBucket(2);
     await pushN(7);
     for (let seq = 1; seq <= 7; seq++) await putCheckpoint(seq);
-    await gc({ pruneBefore: 6 });
+    await gcOk({ step: "prune", seq: 6 });
     expect([...services.bucket.objects.keys()].sort()).toEqual([
       checkpointKey(VAULT, 6),
       checkpointKey(VAULT, 7),
     ]);
   });
 
-  test("refuses to prune without a checkpoint at the seq, deleting nothing", async () => {
+  test("refuses to prune without a stored checkpoint at the seq", async () => {
     await pushN(3);
-    await call("PUT", routes.chunk(VAULT, CHUNK_A), { bytes: "a" });
     await expectError(
-      await gc({ chunks: [CHUNK_A], pruneBefore: 2 }),
+      await gc({ step: "prune", seq: 2 }),
+      409,
+      "no_checkpoint",
+    );
+    // A record whose object is gone is not enough.
+    await putCheckpoint(2);
+    services.bucket.objects.delete(checkpointKey(VAULT, 2));
+    await expectError(
+      await gc({ step: "prune", seq: 2 }),
       409,
       "no_checkpoint",
     );
@@ -977,8 +1262,32 @@ describe("GC", () => {
     );
   });
 
-  test("rejects an empty request", async () => {
-    await expectError(await gc({ chunks: [] }), 400, "invalid_request");
+  test("the status tells every device what cleanup has done", async () => {
+    const status = async () => {
+      const response = await call("GET", routes.cleanup(VAULT));
+      expect(response.status).toBe(200);
+      return CleanupStatusResponse.parse(await response.json());
+    };
+    await pushN(3);
+    clock.advance(100);
+    expect(await status()).toEqual({
+      head: 3,
+      prunedBefore: 0,
+      cleanedSeq: 0,
+      unfinished: false,
+      ageMs: 100,
+    });
+    await pruneToHead();
+    expect(await status()).toMatchObject({ prunedBefore: 3, unfinished: true });
+    await gcOk({ step: "finish", seq: 3, left: false });
+    clock.advance(7);
+    expect(await status()).toEqual({
+      head: 3,
+      prunedBefore: 3,
+      cleanedSeq: 3,
+      unfinished: false,
+      ageMs: 7,
+    });
   });
 });
 

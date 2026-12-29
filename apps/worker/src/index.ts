@@ -15,6 +15,7 @@ export function servicesFromEnv(env: Env): Services {
     adminSecret: env.ADMIN_SECRET,
     vault: (vaultId) => env.VAULT.getByName(vaultId),
     bucket: env.BUCKET,
+    now: Date.now,
   };
 }
 

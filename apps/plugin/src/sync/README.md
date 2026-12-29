@@ -24,7 +24,9 @@ and a fake server.
 | `merge-bases.ts`  | `MergeBases`: last synced content of text files, kept on the device for merges       |
 | `snapshot.ts`     | The server log as data: decrypted commits, files folded from a checkpoint            |
 | `checkpoints.ts`  | `CheckpointWriter`: a checkpoint every N commits                                     |
-| `gc.ts`           | Retention policies, `planGc` (the dry run) and `runGc`                               |
+| `cleanup.ts`      | `runCleanup`: removes old versions from the server; when that is due                 |
+| `auto-cleanup.ts` | `AutoCleanup`: runs it in the background                                             |
+| `management.ts`   | `managementProof`: what authorises a deletion                                        |
 | `testing/`        | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
 
 ## Wiring it up
@@ -43,6 +45,7 @@ const engine = await SyncEngine.open({
 await engine.sync({ scan: true }); // on start
 // on a WebSocket head, every 60 s, on resume: engine.pull()
 // on visibilitychange to hidden, on quit: engine.flush()
+// after every sync that worked: cleanup.poke(), an AutoCleanup over the engine
 ```
 
 ## How it works
@@ -60,7 +63,7 @@ encrypted commit built on `lastSeq`, with the IDs of every chunk it references
 in plaintext (`commitChunks`; the server sees them as R2 keys anyway). A batch over 32 MiB or 500 files becomes
 several commits. On a 409 the engine pulls (applying the other commits, with
 the conflict rules below), plans the changes again from the same paths, and
-retries, up to 5 times. On a 409 `missing_chunks` (GC deleted a chunk the push
+retries, up to 5 times. On a 409 `missing_chunks` (a cleanup deleted a chunk the push
 reused after the missing check) it uploads those chunks too and retries,
 within the same 5 attempts. A failed automatic push goes back on the queue and is
 retried after 30 s.
@@ -72,7 +75,7 @@ are contiguous, decrypts each commit and folds it into the net change per file.
 Only the files touched are kept in memory, not the commits.
 `decodeCommit` rejects a commit whose plaintext chunk list (if it has one)
 differs from the chunks its changes use, so neither a device nor the server
-can use the list to hide a chunk from GC.
+can use the list to hide a chunk from cleanup.
 
 The plan is then applied through the `VaultAdapter` in three steps:
 
@@ -154,7 +157,16 @@ version may be known only from the index, under a path the pull has changed
 since, so `SyncState.unfinished` keeps the version of every renamed file, and
 where the file is now, until the pull is done.
 
-**Behind a GC.** If GC pruned commits the device has not pulled, `GET
+**A version replaced during the pull.** The server keeps only the newest
+version, so a cleanup on another device can delete one that this pull is about
+to download. A 404 for a chunk (`MissingContentError`) makes the pull plan again
+from the newest state. A 410 in the middle of reading the log does the same by
+way of the checkpoint, and so does a checkpoint that a newer one replaced
+before it was read. One pull makes at most 5 plans (`MAX_PULL_PLANS`). If the new
+plan is not newer than the one that failed, the content is really lost: the
+pull fails and names the file.
+
+**Behind a cleanup.** If a cleanup pruned commits the device has not pulled, `GET
 /commits` answers 410 `commits_pruned`. The engine then plans from the latest
 checkpoint as if it had read the commits in between: a synced path missing
 from the checkpoint is a remote delete, and each file in it that differs from
@@ -286,7 +298,7 @@ database (`IndexedDbIndexStore.remove`), and connecting to another vault
 removes the old one's bases (`clearBases`). A plugin from before version 2 of
 the database cannot open it after the upgrade.
 
-## Checkpoints and GC
+## Checkpoints and cleanup
 
 Plan §4.1 and §4.4.
 
@@ -298,42 +310,48 @@ uses only the server's log (`snapshot.ts`), not this device's index, so paths
 this device excludes are still in the checkpoint. Devices that cross the same
 multiple race for the same seq; the loser's 409 is ignored. A failure emits an
 `error` event and the next sync tries again. Nothing is requested until
-`lastSeq` reaches a multiple.
+`lastSeq` reaches a multiple. Cleanup writes checkpoints of its own and usually
+gets there first.
 
-**Retention.** `{mode: "all"}` (the default) keeps every version, so GC
-deletes nothing. `{mode: "days", days}` keeps every version from the last
-`days` days, judged by the server's `createdAt`, plus the vault as it was at
-the cutoff. The server prunes only a prefix of the log, and only up to a
-stored checkpoint. Thinning inside the kept range (say, one version a day)
-would leave commits that point at deleted chunks, and a lagging device would
-fail when it replays them. So older history collapses into the checkpoint at
-the cutoff.
+**Cleanup.** `runCleanup` leaves the latest version of each file on the server
+and deletes everything older. It deletes data that has no other copy there, so
+the order matters. The comment at the top of `cleanup.ts` has the steps:
 
-**GC.** `planGc` reads the log: everything from seq 0, or after a 410 the
-oldest checkpoint and the commits after it. Every chunk those use is a
-candidate. `pruneBefore` is the seq just before the first commit inside the
-window, or the head if every commit is older. The chunks still in use are
-those of the vault at `pruneBefore` and of every put after it. The other
-candidates are deleted. The plan is the dry run, and the UI shows it.
-`runGc` then:
+1. `SyncEngine.syncedState()` gives the seq H and the index of a device that has
+   caught up. It gives `null`, and nothing happens, after a failed or
+   unfinished pull, when the head is known to be higher, after a rollback, or
+   while merge bases are still to be stored (another device's cleanup may
+   delete the only other copy of them, but this one's must not).
+2. The files at H are folded from the server's log alone and compared with the
+   index. Paths this device excludes are in the fold but are not compared.
+3. The checkpoint for H is uploaded, read back, decrypted and compared.
+4. Every chunk it lists must be in R2 (`GET /chunks`), and not being deleted.
+5. `POST /gc` with `prune`, then `delete`, then `finish`.
 
-1. re-reads the log after the plan's head and keeps any chunk a newer commit
-   uses;
-2. uploads the checkpoint at `pruneBefore` if none is stored there;
-3. calls `POST /gc` with `pruneBefore` and the first 1000 chunk IDs, then the
-   remaining IDs in batches of 1000. Each request carries `head`, the head the
-   re-read reached.
+A check that fails throws `CleanupRefusedError` before anything is deleted,
+unless another device cleaned up meanwhile, which explains the difference:
+then the result is `superseded`. Everything up to `prune` can be repeated, and
+what is left after it is found again by listing R2, so an interrupted cleanup
+needs no record of its own.
 
-Pruning goes first. If a later batch fails, the leftover chunks only cost
-storage, whereas chunks deleted from commits still in the log would break
-replays. The admin secret is an argument and is never stored.
+The server does not trust the list of chunks to delete. It keeps each chunk
+that a commit after H lists, or that is in no commit and younger than 3 days
+(`LEFTOVER_CHUNK_MIN_AGE_MS`). It marks the others before R2 deletes them, and
+refuses (409 `missing_chunks`) any commit that lists a marked or deleted chunk,
+so a device that skipped an upload because the server still had the chunk
+uploads it again.
 
-Other devices can keep syncing while GC runs. VaultDO keeps a registry of
-stored chunks. Before it deletes chunks it marks them, and it refuses (409
-`missing_chunks`) any commit that lists a marked or deleted chunk, so a device
-that skipped uploading a chunk because the server still had it uploads it
-again. VaultDO also keeps any listed chunk that a commit after `head` lists,
-since GC could not have seen that use.
+**When.** `AutoCleanup.poke()` is called after each sync. It asks for the status
+(`GET /cleanup`) at random times, 10 to 120 s after the first poke and then every
+22 to 38 minutes, and `isCleanupDue` decides (`CLEANUP_TRIGGERS`): after 200
+commits but at most hourly, after a day with any commit, after a week without,
+and 6 hours after one that did not finish. `CLEANUP_LIMITS` caps what one
+cleanup deletes, because of the Free plan's daily limit on row writes.
 
-Limit: a chunk from a push that never committed is not in any commit, so GC
-cannot find it.
+**The key.** `managementKey` returns a copy of the management key for each `gc`
+request, which is wiped afterwards. It throws once the vault is locked, and
+`stop()` prevents any further request.
+
+`cleanup.test.ts` runs pushes, further cleanups, failures and stops before each
+request of a cleanup in turn. `tests/e2e/src/cleanup.test.ts` runs random
+histories on three devices against the real Worker.

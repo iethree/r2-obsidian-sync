@@ -11,7 +11,7 @@ import {
 import type { ApiClient } from "./api.ts";
 import { decodeCommit, sha256Hex } from "./codec.ts";
 import { conflictCopyPath, keepBothResolver } from "./conflict.ts";
-import { planGc, runGc } from "./gc.ts";
+import { cleanUp } from "./testing/cleanup.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
 import { FakeServer } from "./testing/fake-server.ts";
 import { ManualClock } from "./testing/manual-clock.ts";
@@ -359,19 +359,12 @@ describe("a local save just before the engine acts", () => {
   });
 
   test("the checkpoint reload after a 410", async () => {
-    const DAY = 24 * 60 * 60 * 1000;
     const { a, b } = await twoDevices({ checkpointInterval: 0 });
     await a.write("note.md", "from a");
     await a.sync();
     await a.write("other.md", "other");
     await a.sync();
-    const gc = { api: server.client("device-A0000"), keys, vaultId };
-    const plan = await planGc(
-      gc,
-      { mode: "days", days: 1 },
-      clock.now() + 2 * DAY,
-    );
-    await runGc(gc, plan, server.adminSecret);
+    await cleanUp(server, vaultId, keys);
 
     const save = saveAt(b.vault, "write", "note.md", "note.md", "saved on b");
     await b.sync();

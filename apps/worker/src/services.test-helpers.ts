@@ -39,8 +39,9 @@ export function testServices(
   return {
     account: new AccountService(sqliteExecutor(), clock),
     adminSecret,
-    bucket: new MemoryBucket(),
+    bucket: new MemoryBucket(1000, () => new Date(clock.now())),
     vaults,
+    now: () => clock.now(),
     vault(vaultId) {
       let vault = vaults.get(vaultId);
       if (!vault) {

@@ -68,7 +68,7 @@ export interface LoggedRequest {
 
 /** A fresh deployment: one account, an empty bucket, no vaults. */
 export class InProcessWorker {
-  readonly bucket = new MemoryBucket();
+  readonly bucket = new MemoryBucket(1000, () => new Date());
   readonly env: Env;
   readonly requests: LoggedRequest[] = [];
   /**

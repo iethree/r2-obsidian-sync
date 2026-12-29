@@ -16,6 +16,7 @@ import {
   type AccountApi,
   type DeviceWriteResult,
   type EnrolmentKey,
+  type ManagementDenial,
   type ManagementRequest,
   type PutKeyringResult,
   type RotateKeyringResult,
@@ -93,5 +94,8 @@ export class AccountDO extends DurableObject<Env> implements AccountApi {
   }
   hasVault(vaultId: string): Promise<boolean> {
     return this.#account.hasVault(vaultId);
+  }
+  authorize(auth: ManagementRequest): Promise<ManagementDenial | null> {
+    return this.#account.authorize(auth);
   }
 }

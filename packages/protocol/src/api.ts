@@ -1,13 +1,15 @@
 // Request and response bodies of the v1 API (§5.1). Every route needs
 // `Authorization: Bearer <deviceToken>` except `POST /v1/enroll`. The
-// sensitive account routes also need a management proof (see below). Chunk and
-// checkpoint bodies are raw encrypted envelopes (`application/octet-stream`),
-// so they have no schema here; everything else is JSON.
+// sensitive account routes and `POST gc` also need a management proof (see
+// below). Chunk and checkpoint bodies are raw encrypted envelopes
+// (`application/octet-stream`), so they have no schema here; everything else
+// is JSON.
 
 import { z } from "zod";
 import {
   MAX_BATCH_IDS,
   MAX_COMMITS_PER_PAGE,
+  MAX_GC_CHUNKS,
   MAX_IDS_PER_REQUEST,
   WS_PROTOCOL,
   WS_TOKEN_PROTOCOL_PREFIX,
@@ -37,10 +39,11 @@ export type ErrorResponse = z.infer<typeof ErrorResponse>;
 // --- Management proofs ------------------------------------------------------
 
 /**
- * `PUT /v1/keyring`, `POST /v1/keyring/rotate`, `PUT /v1/devices/:id` and
- * `DELETE /v1/devices/:id` need the `MANAGEMENT_PROOF_HEADER` header
- * as well as the device token, so a token stolen from a device's settings
- * cannot change keys or devices. Its value is `<timestamp>.<nonce>.<mac>`:
+ * `PUT /v1/keyring`, `POST /v1/keyring/rotate`, `PUT /v1/devices/:id`,
+ * `DELETE /v1/devices/:id` and `POST /v1/vaults/:v/gc` need the
+ * `MANAGEMENT_PROOF_HEADER` header as well as the device token, so a token
+ * stolen from a device's settings cannot change keys or devices, or delete
+ * anything. Its value is `<timestamp>.<nonce>.<mac>`:
  * the client's time in ms, 16 random bytes as base64url, and the base64url
  * HMAC-SHA256 of {@link managementProofMessage} under the management key,
  * HKDF(MK, "r2os/v1/management"). The server stores that key (it reveals
@@ -310,8 +313,9 @@ export type ChunkBatchRequest = z.infer<typeof ChunkBatchRequest>;
  * reveals nothing new. It accepts the commit only if every listed chunk is
  * stored and not being deleted by GC; otherwise the response is 409
  * {@link CommitMissingChunksResponse}. Readers check the list against the
- * decrypted commit. Clients from before the list existed omit it; their
- * commits are not checked.
+ * decrypted commit. Clients from before the list existed omit it. Their
+ * commits cannot be checked, so once a cleanup has deleted chunks in the
+ * vault they are refused with 400 `chunk_list_required`.
  */
 export const PushCommitRequest = z.object({
   baseSeq: Seq,
@@ -437,43 +441,100 @@ export function wsProtocols(deviceToken: string): string[] {
   return [WS_PROTOCOL, `${WS_TOKEN_PROTOCOL_PREFIX}${deviceToken}`];
 }
 
-// --- POST /v1/vaults/:v/gc --------------------------------------------------
+// --- Cleanup ------------------------------------------------------------------
 
 /**
- * Deletes the listed chunks and, if `pruneBefore` is set, the commits and
- * checkpoints with a seq below it. `pruneBefore` must be the seq of a stored
- * checkpoint, so the log can still be replayed from it; otherwise the
- * response is 409 with error code `no_checkpoint`. Needs the
- * `X-R2OS-Admin-Secret` header as well as the device token. This is the only
- * route that deletes anything.
- *
- * `head` is the head of the log the client read to choose `chunks`. The
- * server keeps any listed chunk that a commit after `head` lists, since the
- * client could not have seen that use. Without `head`, every listed chunk is
- * deleted. Once GC starts on a chunk, commits that list it get 409
- * `missing_chunks` until it is uploaded again.
+ * GET /v1/vaults/:v/cleanup: what a device needs to decide whether old
+ * versions should be cleaned up. Times are ages on the server's clock, so a
+ * device with a wrong clock decides the same.
  */
-export const GcRequest = z
-  .object({
-    chunks: ChunkIdList.default([]),
-    pruneBefore: Seq.optional(),
-    head: Seq.optional(),
-  })
-  .refine((r) => r.chunks.length > 0 || r.pruneBefore !== undefined, {
-    message: "give chunks to delete, pruneBefore, or both",
-  });
+export const CleanupStatusResponse = z.object({
+  head: Seq,
+  /** Commits and checkpoints below this seq cannot be read any more. */
+  prunedBefore: Seq,
+  /** The seq of the last cleanup that finished; 0 if none has. */
+  cleanedSeq: Seq,
+  /**
+   * True if a cleanup started deleting and has not finished: one is running,
+   * was interrupted, or left the rest for later.
+   */
+  unfinished: z.boolean(),
+  /**
+   * Milliseconds since a cleanup last deleted or finished something; if none
+   * has, since the oldest commit. 0 for an empty vault.
+   */
+  ageMs: z.int().nonnegative(),
+});
+export type CleanupStatusResponse = z.infer<typeof CleanupStatusResponse>;
+
+/** A chunk in R2, as cleanup sees it. */
+export const ChunkInfo = z.object({
+  id: ChunkId,
+  /** Milliseconds since it was uploaded. */
+  ageMs: z.int().nonnegative(),
+  /**
+   * The newest commit that lists it. 0: none does. Its upload was never
+   * committed, or not yet, or the commit is from before pushes listed chunks.
+   */
+  refSeq: Seq,
+  /** A cleanup is deleting it, so it does not count as stored. */
+  deleting: z.boolean(),
+});
+export type ChunkInfo = z.infer<typeof ChunkInfo>;
+
+/**
+ * GET /v1/vaults/:v/chunks?cursor=: the chunks in R2, a page at a time.
+ * `cursor` is `null` on the last page. A page may be empty and not the last.
+ */
+export const ListChunksResponse = z.object({
+  chunks: z.array(ChunkInfo),
+  cursor: z.string().min(1).nullable(),
+});
+export type ListChunksResponse = z.infer<typeof ListChunksResponse>;
+
+/**
+ * POST /v1/vaults/:v/gc: one step of a cleanup up to `seq`, the seq of a
+ * checkpoint that the client has read back and checked. This is the only
+ * route that deletes anything. It needs a management proof as well as the
+ * device token; the admin secret does not count.
+ *
+ * - `prune` deletes the commits and checkpoints below `seq`, at most
+ *   `MAX_PRUNE_COMMITS` commits. Repeat it while the response says `more`.
+ *   They cannot be read any more once the first of these requests succeeds.
+ *   409 `no_checkpoint` if no checkpoint is stored at `seq` (another device
+ *   may have cleaned up past it).
+ * - `delete` deletes chunks that the checkpoint at `seq` does not use. 409
+ *   `not_pruned` unless the log is pruned up to exactly `seq`: not yet, or
+ *   another device has cleaned up past it. The server
+ *   keeps a listed chunk if a commit after `seq` lists it, if no commit lists
+ *   it and it is younger than `LEFTOVER_CHUNK_MIN_AGE_MS`, or if another
+ *   request is deleting it. 409 `unlisted_chunks` if a commit after `seq` does
+ *   not say which chunks it uses. Once the server starts on a chunk, commits
+ *   that list it get 409 `missing_chunks` until it is uploaded again.
+ * - `finish` records that the cleanup is done, or that some is `left`. 409
+ *   `not_pruned` as for `delete`.
+ */
+export const GcRequest = z.discriminatedUnion("step", [
+  z.object({ step: z.literal("prune"), seq: Seq.min(1) }),
+  z.object({
+    step: z.literal("delete"),
+    seq: Seq.min(1),
+    chunks: z.array(ChunkId).min(1).max(MAX_GC_CHUNKS),
+  }),
+  z.object({ step: z.literal("finish"), seq: Seq.min(1), left: z.boolean() }),
+]);
 export type GcRequest = z.infer<typeof GcRequest>;
 
 /**
- * `deleted`: how many of the listed chunks existed and were deleted.
- * `kept`: how many listed chunks were kept because a commit after `head`
- * lists them (0 from servers older than `head`).
- * `prunedCommits` and `prunedCheckpoints`: how many were pruned.
+ * `deleted` and `kept`: how many of the listed chunks were deleted, and how
+ * many the server kept. `prunedCommits` and `prunedCheckpoints`: how many this
+ * request pruned. `more`: commits below `seq` are left to prune.
  */
 export const GcResponse = z.object({
   deleted: z.int().nonnegative(),
-  kept: z.int().nonnegative().default(0),
+  kept: z.int().nonnegative(),
   prunedCommits: z.int().nonnegative(),
   prunedCheckpoints: z.int().nonnegative(),
+  more: z.boolean(),
 });
 export type GcResponse = z.infer<typeof GcResponse>;

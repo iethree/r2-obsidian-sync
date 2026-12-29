@@ -17,6 +17,7 @@ export const routes = {
   device: (deviceId: string) =>
     `${API_PREFIX}/devices/${DeviceId.parse(deviceId)}`,
   vaults: () => `${API_PREFIX}/vaults`,
+  chunks: (vaultId: string) => `${vault(vaultId)}/chunks`,
   missingChunks: (vaultId: string) => `${vault(vaultId)}/chunks/missing`,
   chunkBatch: (vaultId: string) => `${vault(vaultId)}/chunks/batch`,
   chunk: (vaultId: string, chunkId: string) =>
@@ -27,6 +28,7 @@ export const routes = {
   checkpoint: (vaultId: string, seq: number) =>
     `${vault(vaultId)}/checkpoints/${Seq.parse(seq)}`,
   ws: (vaultId: string) => `${vault(vaultId)}/ws`,
+  cleanup: (vaultId: string) => `${vault(vaultId)}/cleanup`,
   gc: (vaultId: string) => `${vault(vaultId)}/gc`,
 } as const;
 

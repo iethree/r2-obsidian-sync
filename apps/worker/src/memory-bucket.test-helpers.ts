@@ -30,6 +30,8 @@ export class MemoryBucket implements BlobStore {
    * slip another request in between.
    */
   afterPut: ((key: string) => Promise<void>) | undefined;
+  /** Runs before each `delete`, so a test can delay or fail it. */
+  beforeDelete: ((keys: string[]) => Promise<void>) | undefined;
 
   /** @param pageSize keys per `list` page (R2's is 1000). */
   constructor(
@@ -84,6 +86,7 @@ export class MemoryBucket implements BlobStore {
 
   async delete(keys: string[]): Promise<void> {
     if (keys.length > 1000) throw new Error("R2 deletes at most 1000 keys");
+    await this.beforeDelete?.(keys);
     for (const key of keys) {
       this.deletedKeys.push(key);
       this.objects.delete(key);
@@ -101,7 +104,10 @@ export class MemoryBucket implements BlobStore {
     const page = keys.slice(0, this.pageSize);
     const truncated = page.length < keys.length;
     return {
-      objects: page.map((key) => ({ key })),
+      objects: page.map((key) => ({
+        key,
+        uploaded: this.objects.get(key)!.uploaded,
+      })),
       truncated,
       cursor: truncated ? page.at(-1) : undefined,
     };

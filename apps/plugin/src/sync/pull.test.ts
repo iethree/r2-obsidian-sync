@@ -12,7 +12,6 @@ import type { Change } from "@privatesync/protocol";
 import type { ApiClient } from "./api.ts";
 import { sha256Hex } from "./codec.ts";
 import { keepBothResolver } from "./conflict.ts";
-import { planGc, runGc } from "./gc.ts";
 import { MemoryIndexStore } from "./index-store.ts";
 import { orderMoves, PullPlanner } from "./pull-plan.ts";
 import {
@@ -20,6 +19,7 @@ import {
   readCommits,
   type SnapshotFiles,
 } from "./snapshot.ts";
+import { cleanUp } from "./testing/cleanup.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
 import { FakeServer } from "./testing/fake-server.ts";
 import { ManualClock } from "./testing/manual-clock.ts";
@@ -109,10 +109,7 @@ function limitedApi(deviceId: string) {
 
 /** Prunes everything before the head, leaving a checkpoint there. */
 async function pruneAll(): Promise<void> {
-  const o = { api: server.client("device-G0000"), keys, vaultId };
-  const later = clock.now() + 2 * 24 * 60 * 60 * 1000;
-  const plan = await planGc(o, { mode: "days", days: 1 }, later);
-  await runGc(o, plan, server.adminSecret);
+  await cleanUp(server, vaultId, keys);
 }
 
 async function serverFiles(): Promise<SnapshotFiles> {

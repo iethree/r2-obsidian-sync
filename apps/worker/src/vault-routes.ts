@@ -1,13 +1,13 @@
 // Vault routes of the v1 API (§5.1): chunks and checkpoints in R2, the commit
 // log and WebSocket in VaultDO, and GC. Every route needs a device token and a
-// vault that is in AccountDO's registry. Only `POST gc` deletes anything.
+// vault that is in AccountDO's registry. Only `POST gc` deletes anything, and it
+// needs a management proof as well.
 //
 // VaultDO's chunk registry (see vault.ts) tracks which chunks are stored, so
 // commits are checked against it without R2 calls. R2 is asked only about
 // chunk IDs the registry has never seen: chunks stored before it existed.
 
 import {
-  ADMIN_SECRET_HEADER,
   API_PREFIX,
   ChunkBatchRequest,
   ChunkId,
@@ -17,6 +17,7 @@ import {
   MAX_CHECKPOINT_OBJECT_BYTES,
   MAX_CHUNK_OBJECT_BYTES,
   MAX_COMMIT_REQUEST_BYTES,
+  MAX_PRUNE_COMMITS,
   MissingChunksRequest,
   OCTET_STREAM,
   PushCommitRequest,
@@ -25,12 +26,15 @@ import {
   checkpointKey,
   checkpointsPrefix,
   chunkKey,
+  chunksPrefix,
   encodeChunkBatch,
+  type CleanupStatusResponse,
   type CommitConflictResponse,
   type CommitMissingChunksResponse,
   type GcResponse,
   type LatestCheckpointResponse,
   type ListCheckpointsResponse,
+  type ListChunksResponse,
   type ListCommitsResponse,
   type MissingChunksResponse,
   type PushCommitResponse,
@@ -38,7 +42,8 @@ import {
   type PutChunkResponse,
 } from "@privatesync/protocol";
 import { ifAbsent, mapLimit, type BlobBody, type BlobStore } from "./blobs.ts";
-import { HttpError, json, readBytes, readJson } from "./http.ts";
+import { HttpError, json, parseJson, readBytes, readJson } from "./http.ts";
+import { denied, managed } from "./management.ts";
 import {
   deviceRoute,
   isWebSocketUpgrade,
@@ -47,7 +52,6 @@ import {
   type Route,
   type VaultStub,
 } from "./router.ts";
-import { secretsEqual } from "./secrets.ts";
 import type { RecordCheckpointResult } from "./vault.ts";
 
 /** Most R2 calls one request has in flight at once. */
@@ -67,6 +71,12 @@ export const MAX_R2_HEADS = 990;
  */
 const BATCH_R2_CONCURRENCY = 6;
 
+/**
+ * Most pages of old checkpoints one `gc` request deletes. The next request
+ * goes on from there.
+ */
+const MAX_CHECKPOINT_PAGES = 10;
+
 /** How many times a chunk PUT writes before giving up on a tombstone. */
 const MAX_CHUNK_WRITES = 3;
 
@@ -78,20 +88,17 @@ interface VaultContext extends DeviceContext {
 
 /**
  * A route under `/v1/vaults/:vault`. Checks the vault ID and that the vault
- * is in the registry before `handler` runs; `beforeVault` runs first, after
- * the device-token check.
+ * is in the registry before `handler` runs.
  */
 function vaultRoute(
   method: Method,
   suffix: string,
   handler: (ctx: VaultContext) => Promise<Response>,
-  beforeVault?: (ctx: DeviceContext) => Promise<void>,
 ): Route {
   return deviceRoute(
     method,
     `${API_PREFIX}/vaults/:vault${suffix}`,
     async (ctx) => {
-      await beforeVault?.(ctx);
       const vaultId = parseParam(VaultId, ctx.params.vault, "vault ID");
       if (!(await ctx.services.account.hasVault(vaultId))) {
         throw new HttpError(404, "vault_not_found", `no vault ${vaultId}`);
@@ -130,21 +137,6 @@ function blobResponse(blob: BlobBody): Response {
       "Content-Length": String(blob.size),
     },
   });
-}
-
-/** Checks `ADMIN_SECRET_HEADER` against `ADMIN_SECRET`. */
-async function requireAdminSecret({ request, services }: DeviceContext) {
-  if (!services.adminSecret) {
-    throw new HttpError(500, "misconfigured", "ADMIN_SECRET is not set");
-  }
-  const given = request.headers.get(ADMIN_SECRET_HEADER) ?? "";
-  if (!given || !(await secretsEqual(given, services.adminSecret))) {
-    throw new HttpError(
-      403,
-      "invalid_admin_secret",
-      `${ADMIN_SECRET_HEADER} is missing or wrong`,
-    );
-  }
 }
 
 function checkpointError(
@@ -195,7 +187,7 @@ async function deleteCheckpointsBefore(
   const prefix = checkpointsPrefix(vaultId);
   const end = checkpointKey(vaultId, before);
   let cursor: string | undefined;
-  for (;;) {
+  for (let pages = 0; pages < MAX_CHECKPOINT_PAGES; pages++) {
     const page = await bucket.list({ prefix, cursor });
     const keys = page.objects.map((o) => o.key).filter((k) => k < end);
     if (keys.length > 0) await bucket.delete(keys);
@@ -207,6 +199,31 @@ async function deleteCheckpointsBefore(
 
 export const vaultRoutes: Route[] = [
   // --- Chunks ---------------------------------------------------------------
+
+  // One page of the chunks in R2, for cleanup. Ages are on R2's clock.
+  vaultRoute("GET", "/chunks", async (ctx) => {
+    const prefix = chunksPrefix(ctx.vaultId);
+    const page = await ctx.services.bucket.list({
+      prefix,
+      cursor: ctx.url.searchParams.get("cursor") || undefined,
+    });
+    const now = ctx.services.now();
+    const found = page.objects.flatMap(({ key, uploaded }) => {
+      const id = ChunkId.safeParse(key.slice(key.lastIndexOf("/") + 1));
+      if (!id.success) return [];
+      return [{ id: id.data, ageMs: Math.max(0, now - uploaded.getTime()) }];
+    });
+    const uses =
+      found.length > 0 ? await ctx.vault.chunkUses(found.map((c) => c.id)) : [];
+    return json({
+      chunks: found.map((c, i) => ({
+        ...c,
+        refSeq: uses[i]!.refSeq,
+        deleting: uses[i]!.gone,
+      })),
+      cursor: (page.truncated && page.cursor) || null,
+    } satisfies ListChunksResponse);
+  }),
 
   vaultRoute("POST", "/chunks/missing", async (ctx) => {
     const { ids } = await readJson(ctx.request, MissingChunksRequest);
@@ -333,6 +350,13 @@ export const vaultRoutes: Route[] = [
     if ("head" in result) {
       return json({ head: result.head } satisfies CommitConflictResponse, 409);
     }
+    if ("listRequired" in result) {
+      throw new HttpError(
+        400,
+        "chunk_list_required",
+        "Old versions were cleaned up in this vault, so a change must say which chunks it uses. Update the PrivateSync plugin on this device.",
+      );
+    }
     return json(
       {
         error: {
@@ -425,70 +449,95 @@ export const vaultRoutes: Route[] = [
     return ctx.vault.fetch(ctx.request);
   }),
 
-  // --- GC -------------------------------------------------------------------
+  // --- Cleanup --------------------------------------------------------------
 
-  vaultRoute(
-    "POST",
-    "/gc",
-    async (ctx) => {
-      const { chunks, pruneBefore, head } = await readJson(
-        ctx.request,
-        GcRequest,
-      );
-      const { bucket } = ctx.services;
+  vaultRoute("GET", "/cleanup", async (ctx) => {
+    return json(
+      (await ctx.vault.cleanupStatus()) satisfies CleanupStatusResponse,
+    );
+  }),
 
-      let pruned = { commits: 0, checkpoints: 0 };
-      if (pruneBefore !== undefined) {
-        const result = await ctx.vault.prune(pruneBefore);
-        if (!result) {
-          throw new HttpError(
-            409,
-            "no_checkpoint",
-            `pruneBefore must be the seq of a checkpoint; ${pruneBefore} is not`,
-          );
+  vaultRoute("POST", "/gc", async (ctx) => {
+    const { text, auth } = await managed(ctx);
+    const refused = await ctx.services.account.authorize(auth);
+    if (refused) throw denied(refused);
+    const request = parseJson(text, GcRequest);
+    const done: GcResponse = {
+      deleted: 0,
+      kept: 0,
+      prunedCommits: 0,
+      prunedCheckpoints: 0,
+      more: false,
+    };
+    switch (request.step) {
+      case "prune":
+        return json({ ...done, ...(await prune(ctx, request.seq)) });
+      case "delete":
+        return json({
+          ...done,
+          ...(await deleteChunks(ctx, request.seq, request.chunks)),
+        });
+      case "finish":
+        if (!(await ctx.vault.finishCleanup(request.seq, request.left))) {
+          throw notPruned(request.seq);
         }
-        pruned = result;
-        // Listing R2, not just the pruned records, also removes objects left
-        // by an earlier GC or checkpoint PUT that failed half way.
-        await deleteCheckpointsBefore(bucket, ctx.vaultId, pruneBefore);
-      }
-
-      // Mark the chunks first: from here on, commits that list them get 409
-      // `missing_chunks` and PUTs of them wait until the delete is over.
-      let deleted = 0;
-      let kept = 0;
-      if (chunks.length > 0) {
-        const plan = await ctx.vault.beginChunkDelete(chunks, head);
-        kept = plan.kept.length;
-        try {
-          // Registry-`stored` chunks exist for sure; ask R2 about the rest.
-          const known = new Set(plan.stored);
-          const others = plan.delete.filter((id) => !known.has(id));
-          const found = await mapLimit(others, R2_CONCURRENCY, (id) =>
-            bucket.head(chunkKey(ctx.vaultId, id)),
-          );
-          const existing = [
-            ...plan.stored,
-            ...others.filter((_, i) => found[i] !== null),
-          ];
-          if (existing.length > 0) {
-            await bucket.delete(
-              existing.map((id) => chunkKey(ctx.vaultId, id)),
-            );
-          }
-          deleted = existing.length;
-        } finally {
-          await ctx.vault.finishChunkDelete(plan.delete);
-        }
-      }
-
-      return json({
-        deleted,
-        kept,
-        prunedCommits: pruned.commits,
-        prunedCheckpoints: pruned.checkpoints,
-      } satisfies GcResponse);
-    },
-    requireAdminSecret,
-  ),
+        return json(done);
+    }
+  }),
 ];
+
+function notPruned(seq: number): HttpError {
+  return new HttpError(
+    409,
+    "not_pruned",
+    `the log is not pruned up to seq ${seq}, or was pruned past it`,
+  );
+}
+
+/** The `prune` step: old commits and checkpoints, a batch at a time. */
+async function prune(ctx: VaultContext, seq: number) {
+  const { bucket } = ctx.services;
+  // The checkpoint is all that is left of the commits below it, so look at
+  // the object itself as well as its record.
+  const object = await bucket.head(checkpointKey(ctx.vaultId, seq));
+  const pruned = object && (await ctx.vault.prune(seq, MAX_PRUNE_COMMITS));
+  if (!pruned) {
+    throw new HttpError(
+      409,
+      "no_checkpoint",
+      `there is no checkpoint at seq ${seq}`,
+    );
+  }
+  // Listing R2, not just the pruned records, also removes objects left by an
+  // earlier GC or checkpoint PUT that failed half way.
+  await deleteCheckpointsBefore(bucket, ctx.vaultId, seq);
+  return {
+    prunedCommits: pruned.commits,
+    prunedCheckpoints: pruned.checkpoints,
+    more: pruned.more,
+  };
+}
+
+/** The `delete` step. */
+async function deleteChunks(ctx: VaultContext, seq: number, chunks: string[]) {
+  // Mark the chunks first: from here on, commits that list them get 409
+  // `missing_chunks` and PUTs of them wait until the delete is over.
+  const plan = await ctx.vault.beginChunkDelete(chunks, seq);
+  if (!plan.ok) {
+    if (plan.reason === "not_pruned") throw notPruned(seq);
+    throw new HttpError(
+      409,
+      "unlisted_chunks",
+      `a commit after seq ${seq} does not say which chunks it uses`,
+    );
+  }
+  if (plan.delete.length > 0) {
+    // If this throws, R2 may still act on it, so the chunks stay marked until
+    // the mark is stale (STALE_DELETE_MS). A later cleanup finds them again.
+    await ctx.services.bucket.delete(
+      plan.delete.map((id) => chunkKey(ctx.vaultId, id)),
+    );
+    await ctx.vault.finishChunkDelete(plan.delete, plan.generation);
+  }
+  return { deleted: plan.delete.length, kept: plan.kept.length };
+}

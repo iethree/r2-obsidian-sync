@@ -136,6 +136,49 @@ async function otherDevice(): Promise<TestDevice> {
   });
 }
 
+test("pokes cleanup after a sync that worked, in the foreground only", async () => {
+  const log: string[] = [];
+  const cleanup = {
+    poke: () => void log.push("poke"),
+    stop: () => void log.push("stop"),
+  };
+  const api = server.client("device-A0000");
+  let offline = false;
+  const h = await harness({
+    api: {
+      ...api,
+      listCommits: async (...args) => {
+        if (offline) throw new Error("offline");
+        return api.listCommits(...args);
+      },
+    },
+    session: { cleanup },
+  });
+  await h.session.start();
+  await h.settle();
+  expect(log.length).toBeGreaterThan(0);
+  expect(new Set(log)).toEqual(new Set(["poke"]));
+
+  log.length = 0;
+  offline = true;
+  await h.session.tick();
+  expect(log).toEqual([]);
+
+  offline = false;
+  await h.session.hidden();
+  await h.settle();
+  expect(log).toEqual([]);
+
+  await h.session.visible();
+  await h.settle();
+  expect(log).toContain("poke");
+
+  log.length = 0;
+  h.session.stop();
+  await h.settle();
+  expect(log).toEqual(["stop"]);
+});
+
 describe("start", () => {
   test("starts the socket and pushes files made while not watching", async () => {
     const vault = new MemoryVault(clock);

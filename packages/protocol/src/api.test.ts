@@ -8,6 +8,7 @@ import {
   EnrollRequest,
   EnrollResponse,
   ErrorResponse,
+  CleanupStatusResponse,
   GcRequest,
   GcResponse,
   GetDeviceResponse,
@@ -19,6 +20,7 @@ import {
   RotateKeyringResponse,
   LatestCheckpointResponse,
   ListCheckpointsResponse,
+  ListChunksResponse,
   ListCommitsQuery,
   ListCommitsResponse,
   ListVaultsResponse,
@@ -38,6 +40,7 @@ import {
 } from "./api.ts";
 import {
   MAX_COMMITS_PER_PAGE,
+  MAX_GC_CHUNKS,
   MAX_IDS_PER_REQUEST,
   WS_PROTOCOL,
   WS_TOKEN_PROTOCOL_PREFIX,
@@ -353,31 +356,63 @@ test("WebSocket {head} message", () => {
 });
 
 test("gc", () => {
-  accepts(GcRequest, { chunks: [chunkA] });
-  accepts(GcRequest, { chunks: [chunkA], pruneBefore: 500 });
-  accepts(GcRequest, { pruneBefore: 0 });
-  expect(GcRequest.parse({ pruneBefore: 3 })).toEqual({
-    chunks: [],
-    pruneBefore: 3,
+  accepts(GcRequest, { step: "prune", seq: 500 });
+  accepts(GcRequest, { step: "delete", seq: 7, chunks: [chunkA] });
+  accepts(GcRequest, { step: "finish", seq: 7, left: false });
+  rejects(GcRequest, { step: "prune", seq: 0 });
+  rejects(GcRequest, { step: "prune" });
+  rejects(GcRequest, { step: "delete", seq: 7 });
+  rejects(GcRequest, { step: "delete", seq: 7, chunks: [] });
+  rejects(GcRequest, { step: "delete", chunks: [chunkA] });
+  rejects(GcRequest, {
+    step: "delete",
+    seq: 7,
+    chunks: [chunkA.toUpperCase()],
   });
-  rejects(GcRequest, { chunks: [] });
-  rejects(GcRequest, {});
-  rejects(GcRequest, { pruneBefore: -1 });
-  rejects(GcRequest, { chunks: [chunkA.toUpperCase()] });
-  accepts(GcRequest, { chunks: [chunkA], head: 7 });
-  rejects(GcRequest, { chunks: [chunkA], head: -1 });
-  // `kept` is 0 from servers that do not send it.
-  expect(
-    GcResponse.parse({ deleted: 0, prunedCommits: 0, prunedCheckpoints: 0 }),
-  ).toEqual({ deleted: 0, kept: 0, prunedCommits: 0, prunedCheckpoints: 0 });
-  rejects(GcResponse, {
+  rejects(GcRequest, {
+    step: "delete",
+    seq: 7,
+    chunks: Array.from({ length: MAX_GC_CHUNKS + 1 }, () => chunkA),
+  });
+  rejects(GcRequest, { step: "finish", seq: 7 });
+  // What plugins sent before cleanup had steps.
+  rejects(GcRequest, { chunks: [chunkA], pruneBefore: 500, head: 700 });
+
+  const response = {
     deleted: 0,
-    kept: -1,
+    kept: 0,
     prunedCommits: 0,
     prunedCheckpoints: 0,
+    more: false,
+  };
+  accepts(GcResponse, response);
+  rejects(GcResponse, { ...response, kept: -1 });
+  rejects(GcResponse, { ...response, more: undefined });
+});
+
+test("cleanup status", () => {
+  const status = {
+    head: 9,
+    prunedBefore: 5,
+    cleanedSeq: 5,
+    unfinished: false,
+    ageMs: 1000,
+  };
+  accepts(CleanupStatusResponse, status);
+  rejects(CleanupStatusResponse, { ...status, ageMs: -1 });
+  rejects(CleanupStatusResponse, { ...status, unfinished: undefined });
+});
+
+test("chunk listing", () => {
+  const chunk = { id: chunkA, ageMs: 5, refSeq: 0, deleting: false };
+  accepts(ListChunksResponse, { chunks: [chunk], cursor: null });
+  accepts(ListChunksResponse, { chunks: [], cursor: "next" });
+  rejects(ListChunksResponse, { chunks: [] });
+  rejects(ListChunksResponse, { chunks: [], cursor: "" });
+  rejects(ListChunksResponse, {
+    chunks: [{ ...chunk, refSeq: undefined }],
+    cursor: null,
   });
-  rejects(GcResponse, { deleted: -1, prunedCommits: 0, prunedCheckpoints: 0 });
-  rejects(GcResponse, { deleted: 0 });
 });
 
 test("wsProtocols", () => {

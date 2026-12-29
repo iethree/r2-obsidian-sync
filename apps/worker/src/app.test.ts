@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
-  ADMIN_SECRET_HEADER,
   MANAGEMENT_PROOF_HEADER,
   MANAGEMENT_PROOF_MAX_SKEW_MS,
   CreatePairingCodeResponse,
@@ -856,7 +855,7 @@ describe("CORS", () => {
     const allowHeaders = response.headers.get("Access-Control-Allow-Headers");
     expect(allowHeaders).toContain("Authorization");
     expect(allowHeaders).toContain("Content-Type");
-    expect(allowHeaders).toContain(ADMIN_SECRET_HEADER);
+    expect(allowHeaders).toContain(MANAGEMENT_PROOF_HEADER);
   });
 
   test("preflight from another origin is refused", async () => {

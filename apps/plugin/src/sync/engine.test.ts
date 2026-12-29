@@ -19,6 +19,7 @@ import type { ConflictInput } from "./conflict.ts";
 import { ProtocolError, RollbackError } from "./errors.ts";
 import { HttpApiClient } from "./http-api.ts";
 import { MemoryIndexStore } from "./index-store.ts";
+import { cleanUp } from "./testing/cleanup.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
 import { FakeServer } from "./testing/fake-server.ts";
 import { ManualClock } from "./testing/manual-clock.ts";
@@ -1017,14 +1018,11 @@ describe("chunk lists and GC", () => {
     await b.write("new.md", "shared bytes");
     await b.settle();
     let ran = false;
-    server.beforePush = (v, deviceId) => {
+    server.beforePush = async (v, deviceId) => {
       if (ran || deviceId !== "device-B0000") return;
       ran = true;
-      server.gc(
-        v,
-        { chunks: [shared], head: server.head(v) },
-        server.adminSecret,
-      );
+      const result = await cleanUp(server, v, keys);
+      expect(result).toMatchObject({ deletedChunks: 1 });
     };
     await b.sync();
     server.beforePush = undefined;
@@ -1043,7 +1041,7 @@ describe("chunk lists and GC", () => {
     await a.write("a.md", "a");
     await a.settle();
     server.beforePush = (v) => {
-      server.gc(v, { chunks: server.chunkIds(v) }, server.adminSecret);
+      for (const id of server.chunkIds(v)) server.loseChunk(v, id);
     };
     await expect(a.engine.flush()).rejects.toThrow("still missing chunks");
     server.beforePush = undefined;

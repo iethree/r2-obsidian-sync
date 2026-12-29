@@ -26,6 +26,8 @@ export interface Services {
   vault(vaultId: string): VaultStub;
   /** The R2 bucket of chunks and checkpoints. */
   bucket: BlobStore;
+  /** The time in ms since the epoch. */
+  now(): number;
 }
 
 export interface RouteContext {

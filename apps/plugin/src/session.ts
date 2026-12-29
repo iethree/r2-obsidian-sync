@@ -3,6 +3,7 @@
 // class decides what each means. It has no Obsidian dependency, so tests
 // drive it against the in-memory vault and fake server.
 
+import type { AutoCleanup } from "./sync/auto-cleanup.ts";
 import type { SyncEngine, SyncEvent } from "./sync/engine.ts";
 import { describeProblem, type Problem } from "./status.ts";
 
@@ -17,6 +18,8 @@ export interface HeadNotifier {
 export interface SyncSessionOptions {
   engine: SyncEngine;
   socket?: HeadNotifier | null;
+  /** Removes old versions from the server, in the background. */
+  cleanup?: Pick<AutoCleanup, "poke" | "stop"> | null;
   /**
    * Whether the 60 s tick should also scan the vault. On when config sync is
    * on, since vault events do not cover the config folder (plan §6.4).
@@ -167,6 +170,7 @@ export class SyncSession {
     this.stopped = true;
     this.unsubscribe();
     this.o.socket?.stop();
+    this.o.cleanup?.stop();
     this.engine.close();
   }
 
@@ -177,6 +181,8 @@ export class SyncSession {
     try {
       await task();
       this.problemValue = null;
+      // Not while the app is in the background, where it may be suspended.
+      if (!this.stopped && !this.backgrounded) this.o.cleanup?.poke();
     } catch (e) {
       this.fail(e);
     } finally {

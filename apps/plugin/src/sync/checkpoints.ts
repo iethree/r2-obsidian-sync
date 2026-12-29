@@ -1,6 +1,8 @@
 // Writing checkpoints (plan §4.1). Every `interval` commits the engine
 // uploads an encrypted snapshot of the vault, so a fresh device (or one that
-// fell behind a GC) starts from it instead of replaying the whole log.
+// fell behind a cleanup) starts from it instead of replaying the whole log.
+// Cleanup writes checkpoints too (cleanup.ts), and usually gets there first;
+// these ones cover a vault whose cleanup is held up.
 //
 // Checkpoints go at multiples of `interval`, so devices that cross the same
 // multiple race for the same seq: the loser gets 409 and does nothing. The
@@ -42,23 +44,25 @@ export class CheckpointWriter {
     const latest = (await api.latestCheckpoint(vaultId))?.seq ?? 0;
     this.known = Math.max(this.known, latest);
     if (target <= this.known) return null;
-    const checkpoint = await buildCheckpoint(
-      { api, keys, vaultId },
-      latest,
-      target,
-    );
     try {
+      const checkpoint = await buildCheckpoint(
+        { api, keys, vaultId },
+        latest,
+        target,
+      );
       await api.putCheckpoint(
         vaultId,
         target,
         encodeCheckpoint(keys, vaultId, checkpoint),
       );
     } catch (e) {
-      // Another device wrote it first, or GC pruned past it meanwhile.
-      if (!(e instanceof ApiError) || (e.status !== 409 && e.status !== 410)) {
+      // Another device wrote it first (409), or a cleanup went past it
+      // meanwhile: then the seq is pruned, or what it is built from (410), or
+      // the checkpoint before it is gone (404).
+      if (!(e instanceof ApiError) || ![404, 409, 410].includes(e.status)) {
         throw e;
       }
-      this.known = target;
+      if (e.status === 409) this.known = target;
       return null;
     }
     this.known = target;

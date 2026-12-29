@@ -3,12 +3,14 @@
 // AccountDO instance holds all of it. Written against `SqlExecutor` and
 // `Clock` so it runs under `bun test` with `bun:sqlite`.
 //
-// Keyring writes, rotation, device wrap writes and revocation need a
+// Keyring writes, rotation, device wrap writes, revocation and cleanup need a
 // management proof as well as the device token: an HMAC under the account's
 // management key, HKDF(MK, "r2os/v1/management"), which only a device that
 // holds MK can make (see `managementProofMessage` in the protocol). The key is
 // checked, the nonce used up and the write done in one transaction, so a
 // rotation that replaces the key cannot race a request made with the old one.
+// Cleanup writes to VaultDO, so for it only the check is made here
+// (`authorize`).
 
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -159,6 +161,11 @@ export interface AccountApi {
   createVault(record: VaultRecord, createdBy: string): Promise<boolean>;
   /** True if the vault is in the registry. Only those vaults can be used. */
   hasVault(vaultId: string): Promise<boolean>;
+  /**
+   * Checks the management proof of a request whose write is made elsewhere,
+   * and uses up its nonce. `null` if it verifies.
+   */
+  authorize(auth: ManagementRequest): Promise<ManagementDenial | null>;
 }
 
 const MIGRATIONS = [
@@ -489,6 +496,12 @@ export class AccountService implements AccountApi {
       vaultId,
     );
     return rows.length > 0;
+  }
+
+  async authorize(auth: ManagementRequest): Promise<ManagementDenial | null> {
+    return this.sql.transaction(() =>
+      this.checkProof(this.managementKey(), auth),
+    );
   }
 
   private insertDevice(

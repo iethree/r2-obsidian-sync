@@ -3,6 +3,12 @@
 // Like the plugin, it forwards every vault event to the engine, including
 // the events for the engine's own writes.
 
+import { deriveManagementKey } from "@privatesync/crypto";
+import {
+  type CleanupOptions,
+  type CleanupResult,
+  runCleanup,
+} from "../../../apps/plugin/src/sync/cleanup.ts";
 import {
   SyncEngine,
   type SyncEvent,
@@ -40,6 +46,7 @@ export class Device {
     readonly vault: MemoryVault,
     readonly engine: SyncEngine,
     readonly api: HttpApiClient,
+    private readonly opened: OpenVault,
   ) {
     vault.on((e) =>
       this.track(
@@ -70,7 +77,7 @@ export class Device {
       clock: options.clock,
       checkpointInterval: options.checkpointInterval,
     });
-    return new Device(options.account, vault, engine, api);
+    return new Device(options.account, vault, engine, api, options.vault);
   }
 
   get id(): string {
@@ -91,6 +98,28 @@ export class Device {
     await this.settle();
     await this.engine.sync(options);
     await this.settle();
+  }
+
+  /**
+   * Cleans up the server as the plugin does in the background, whether or not
+   * it is due. `null` if this device has not caught up.
+   */
+  async cleanUp(
+    options: Partial<CleanupOptions> = {},
+  ): Promise<CleanupResult | null> {
+    const state = await this.engine.syncedState();
+    if (!state) return null;
+    return runCleanup(
+      {
+        api: this.api,
+        keys: this.opened.keys,
+        vaultId: this.opened.vaultId,
+        managementKey: () => deriveManagementKey(this.account.mk),
+        isExcluded: () => false,
+        ...options,
+      },
+      state,
+    );
   }
 
   write(path: string, text: string): Promise<void> {

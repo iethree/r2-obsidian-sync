@@ -1,5 +1,5 @@
 // The settings tab (plan §6.5). It is a list of sections so later features
-// (devices, retention and GC) can add their own with
+// (devices, for one) can add their own with
 // `plugin.registerSettingsSection` instead of editing this file.
 
 import { type App, PluginSettingTab, Setting } from "obsidian";
@@ -14,7 +14,7 @@ export interface SettingsSection {
   title: string;
   /**
    * Position: the built-in sections use 0 to 40, so for example devices can
-   * use 60 and retention 70.
+   * use 60.
    */
   order: number;
   /** Adds the section's settings to `containerEl`, below its heading. */

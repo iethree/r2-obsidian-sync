@@ -19,7 +19,7 @@ export interface BlobPutOptions {
 }
 
 export interface BlobList {
-  objects: { key: string }[];
+  objects: { key: string; uploaded: Date }[];
   truncated: boolean;
   cursor?: string;
 }

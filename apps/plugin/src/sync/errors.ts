@@ -31,6 +31,17 @@ export class ProtocolError extends SyncError {
   }
 }
 
+/**
+ * Cleanup found something wrong before it deleted anything, so it deleted
+ * nothing. The message is for the user.
+ */
+export class CleanupRefusedError extends SyncError {
+  constructor(message: string) {
+    super(message);
+    this.name = "CleanupRefusedError";
+  }
+}
+
 /** Downloaded content does not match the size or SHA-256 its commit promised. */
 export class IntegrityError extends SyncError {
   constructor(message: string) {

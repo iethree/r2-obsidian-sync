@@ -27,7 +27,7 @@ export const MAX_CHECKPOINT_OBJECT_BYTES = 32 * 1024 * 1024;
  */
 export const MAX_COMMIT_REQUEST_BYTES = 1024 * 1024;
 
-/** Most chunk IDs in one `chunks/missing` request or one `gc` request. */
+/** Most chunk IDs in one `chunks/missing` request. */
 export const MAX_IDS_PER_REQUEST = 1000;
 
 /**
@@ -48,16 +48,30 @@ export const MAX_BATCH_BYTES = 2 * 1024 * 1024;
 /** Most commits one `GET commits` response returns. */
 export const MAX_COMMITS_PER_PAGE = 1000;
 
+/**
+ * Most chunk IDs in one `gc` request. The Worker hashes, parses and checks
+ * the list within the 10 ms of CPU time the Workers Free plan allows, and
+ * deletes the chunks with a single R2 call.
+ */
+export const MAX_GC_CHUNKS = 500;
+
+/** Most commits one `gc` request prunes. */
+export const MAX_PRUNE_COMMITS = 1000;
+
+/**
+ * A chunk no commit lists is deleted only once it is this old (3 days): it
+ * may belong to a push that is still uploading. Even 4 GiB at the slowest rate
+ * a request may have before it times out (32 KiB/s) take a day and a half.
+ */
+export const LEFTOVER_CHUNK_MIN_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+
 /** Clients write a checkpoint after this many commits (§4.1). */
 export const CHECKPOINT_INTERVAL = 500;
 
-/** Header for `ADMIN_SECRET` on `POST /v1/vaults/:v/gc`. */
-export const ADMIN_SECRET_HEADER = "X-R2OS-Admin-Secret";
-
 /**
- * Header carrying the management proof that sensitive account requests need
- * on top of the device token (keyring writes, rotation, device wrap writes,
- * revocation). See `managementProofMessage`.
+ * Header carrying the management proof that sensitive requests need on top of
+ * the device token (keyring writes, rotation, device wrap writes, revocation,
+ * cleanup). See `managementProofMessage`.
  */
 export const MANAGEMENT_PROOF_HEADER = "X-R2OS-Management";
 

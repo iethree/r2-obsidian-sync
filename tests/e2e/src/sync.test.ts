@@ -12,14 +12,12 @@ import {
 } from "bun:test";
 import { chunkId } from "@privatesync/crypto";
 import {
-  ADMIN_SECRET_HEADER,
   base64UrlToBytes,
   bytesToBase64Url,
   type DeviceInfo,
   MANAGEMENT_PROOF_HEADER,
   chunkKey,
   chunksPrefix,
-  GcResponse,
   routes,
 } from "@privatesync/protocol";
 import { ApiError } from "../../../apps/plugin/src/sync/api.ts";
@@ -29,11 +27,6 @@ import {
   decodeCommit,
   sha256Hex,
 } from "../../../apps/plugin/src/sync/codec.ts";
-import {
-  type GcOptions,
-  planGc,
-  runGc,
-} from "../../../apps/plugin/src/sync/gc.ts";
 import { ManualClock } from "../../../apps/plugin/src/sync/testing/manual-clock.ts";
 import { MemoryVault } from "../../../apps/plugin/src/sync/testing/memory-vault.ts";
 import {
@@ -514,7 +507,7 @@ describe("two devices", () => {
 });
 
 describe("a fresh device", () => {
-  test("starts from the latest checkpoint after GC pruned the log before it", async () => {
+  test("starts from the latest checkpoint after the log before it was pruned", async () => {
     // The engine writes a checkpoint every 5 commits.
     const s = await twoDevices({ checkpointInterval: 5 });
     const { a, vault } = s;
@@ -536,19 +529,12 @@ describe("a fresh device", () => {
     ).toEqual([`${routes.checkpoint(vault.vaultId, seq)} 201`]);
 
     // Prune every commit before the checkpoint, so only it can rebuild them.
-    const gc = await worker.fetch(
-      new Request(BASE_URL + routes.gc(vault.vaultId), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${a.account.deviceToken}`,
-          [ADMIN_SECRET_HEADER]: ADMIN_SECRET,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ pruneBefore: seq }),
-      }),
+    const pruned = await a.api.gc(
+      vault.vaultId,
+      { step: "prune", seq },
+      deriveManagementKey(a.account.mk),
     );
-    expect(gc.status).toBe(200);
-    expect(GcResponse.parse(await gc.json()).prunedCommits).toBe(seq - 1);
+    expect(pruned.prunedCommits).toBe(seq - 1);
 
     await a.write("after.md", "after the checkpoint");
     await a.write("n2.md", "edited after the checkpoint");
@@ -593,255 +579,6 @@ describe("a fresh device", () => {
     expect(c.engine.record("renamed.md")?.syncedSha256).toBe(
       sha256Hex(enc("edited on c")),
     );
-  });
-});
-
-describe("retention and GC", () => {
-  const DAY = 24 * 60 * 60 * 1000;
-
-  afterEach(() => {
-    setSystemTime();
-  });
-
-  function gcOptions({ a, vault }: Setup): GcOptions {
-    return { api: a.api, keys: vault.keys, vaultId: vault.vaultId };
-  }
-
-  /** Chunk object keys in the bucket. */
-  function storedChunks(vaultId: string): Set<string> {
-    const prefix = chunksPrefix(vaultId);
-    return new Set(
-      [...worker.bucket.objects.keys()].filter((k) => k.startsWith(prefix)),
-    );
-  }
-
-  /** Every chunk key the stored commits and checkpoints reference. */
-  async function referencedChunks({ a, vault }: Setup): Promise<Set<string>> {
-    const { vaultId, keys } = vault;
-    const ids = new Set<string>();
-    const checkpoints = await a.api.listCheckpoints(vaultId);
-    for (const info of checkpoints) {
-      const cp = decodeCheckpoint(
-        keys,
-        vaultId,
-        info.seq,
-        await a.api.getCheckpoint(vaultId, info.seq),
-      );
-      for (const f of Object.values(cp.files))
-        f.chunks.forEach((id) => ids.add(id));
-    }
-    const after = checkpoints[0]?.seq ?? 0;
-    const { commits } = await a.api.listCommits(vaultId, after);
-    for (const stored of commits) {
-      for (const c of decodeCommit(keys, vaultId, stored).changes) {
-        if (c.op === "put") c.chunks.forEach((id) => ids.add(id));
-      }
-    }
-    return new Set([...ids].map((id) => chunkKey(vaultId, id)));
-  }
-
-  test("a lagging device gets 410 after GC and recovers from the engine's checkpoint", async () => {
-    const s = await twoDevices({ checkpointInterval: 3 });
-    const { a, b, vault } = s;
-    await a.write("doc.md", "v0");
-    await a.write("old.md", "old");
-    await a.sync();
-    await b.sync();
-    expect(b.engine.lastSeq).toBe(1);
-    for (let i = 1; i <= 4; i++) {
-      await a.write("doc.md", `v${i}`);
-      await a.sync();
-    }
-    await a.vault.delete("old.md");
-    await a.write("new.md", "new");
-    await a.sync();
-    // The engine wrote checkpoints at 3 and 6 on its own.
-    expect(
-      (await a.api.listCheckpoints(vault.vaultId)).map((c) => c.seq),
-    ).toEqual([3, 6]);
-
-    // b edits while it is behind.
-    await b.write("mine.md", "offline on b");
-    await b.settle();
-
-    // Keep nothing older than a day: prune up to the checkpoint at the head.
-    const plan = await planGc(
-      gcOptions(s),
-      { mode: "days", days: 1 },
-      Date.now() + 2 * DAY,
-    );
-    expect(plan.pruneBefore).toBe(6);
-    expect(plan.checkpoint).toBeNull(); // the engine's checkpoint is used
-    expect(await runGc(gcOptions(s), plan, ADMIN_SECRET)).toEqual({
-      deleted: plan.chunksToDelete.length,
-      kept: 0,
-      prunedCommits: 5,
-      prunedCheckpoints: 1,
-    });
-
-    const before = worker.requests.length;
-    await b.sync();
-    const { vaultId } = vault;
-    expect(
-      worker.requests
-        .slice(before)
-        .filter((r) => r.token === b.account.deviceToken)
-        .map((r) => `${r.method} ${r.path} ${r.status}`)
-        .filter((r) => r.includes("/checkpoints") || r.includes("/commits")),
-    ).toEqual([
-      `GET ${routes.commits(vaultId)}?after=1 410`,
-      `GET ${routes.latestCheckpoint(vaultId)} 200`,
-      `GET ${routes.checkpoint(vaultId, 6)} 200`,
-      `GET ${routes.commits(vaultId)}?after=6 200`,
-      `POST ${routes.commits(vaultId)} 201`,
-      // b's checkpoint writer finds the one at 6 and writes nothing.
-      `GET ${routes.latestCheckpoint(vaultId)} 200`,
-    ]);
-    expect(b.events).toContainEqual({ type: "reloaded", seq: 6, fromSeq: 1 });
-    const expected = {
-      "doc.md": "v4",
-      "mine.md": "offline on b",
-      "new.md": "new",
-    };
-    expect(b.vault.snapshot()).toEqual(expected);
-    await a.sync();
-    expect(a.vault.snapshot()).toEqual(expected);
-  });
-
-  test("GC between a device's missing check and its commit: the device uploads the chunk again", async () => {
-    const t0 = Date.UTC(2026, 0, 5, 9);
-    setSystemTime(t0);
-    const s = await twoDevices({ checkpointInterval: 0 });
-    const { a, b, vault } = s;
-    const { vaultId } = vault;
-    await a.write("old.md", "shared text");
-    await a.sync();
-    await a.vault.delete("old.md");
-    await a.sync();
-    await b.sync();
-    const shared = chunkId(vault.keys.id, enc("shared text"));
-    setSystemTime(t0 + 10 * DAY);
-
-    // b writes the same bytes again. Its missing check finds the chunk, so
-    // it skips the upload. Just as its commit arrives, GC (which read the
-    // whole log) deletes that chunk, since no retained version uses it.
-    await b.write("again.md", "shared text");
-    await b.settle();
-    let gcResult: GcResponse | undefined;
-    worker.beforeFetch = async (request) => {
-      const fromB =
-        request.headers.get("Authorization") ===
-        `Bearer ${b.account.deviceToken}`;
-      if (gcResult || !fromB || request.method !== "POST") return;
-      if (new URL(request.url).pathname !== routes.commits(vaultId)) return;
-      const plan = await planGc(
-        gcOptions(s),
-        { mode: "days", days: 1 },
-        Date.now(),
-      );
-      expect(plan.chunksToDelete).toEqual([shared]);
-      gcResult = await runGc(gcOptions(s), plan, ADMIN_SECRET);
-    };
-    const before = worker.requests.length;
-    await b.sync();
-    worker.beforeFetch = undefined;
-
-    expect(gcResult).toEqual({
-      deleted: 1,
-      kept: 0,
-      prunedCommits: 1,
-      prunedCheckpoints: 0,
-    });
-    // The commit was refused instead of pointing at a deleted chunk; b
-    // uploaded the chunk again and the retry landed.
-    expect(
-      worker.requests
-        .slice(before)
-        .filter((r) => r.token === b.account.deviceToken)
-        .map((r) => `${r.method} ${r.path} ${r.status}`),
-    ).toEqual([
-      `GET ${routes.commits(vaultId)}?after=2 200`,
-      `POST ${routes.missingChunks(vaultId)} 200`,
-      `POST ${routes.commits(vaultId)} 409`,
-      `POST ${routes.missingChunks(vaultId)} 200`,
-      `PUT ${routes.chunk(vaultId, shared)} 201`,
-      `POST ${routes.commits(vaultId)} 201`,
-    ]);
-    expect(b.events.filter((e) => e.type === "error")).toEqual([]);
-    expect(storedChunks(vaultId).has(chunkKey(vaultId, shared))).toBe(true);
-    for (const key of await referencedChunks(s)) {
-      expect(storedChunks(vaultId).has(key)).toBe(true);
-    }
-
-    // Every device, including a fresh one, can read the file.
-    await a.sync();
-    expect(a.vault.snapshot()).toEqual({ "again.md": "shared text" });
-    const c = await addDevice(a.account);
-    await c.sync();
-    expect(c.vault.snapshot()).toEqual({ "again.md": "shared text" });
-  });
-
-  test("GC deletes only the chunks no retained version uses", async () => {
-    const t0 = Date.UTC(2026, 0, 5, 9);
-    setSystemTime(t0);
-    const s = await twoDevices({ checkpointInterval: 0 });
-    const { a, b, vault } = s;
-    const { vaultId } = vault;
-    await a.write("diary.md", "monday");
-    await a.write("template.md", "shared text");
-    await a.sync();
-    setSystemTime(t0 + DAY);
-    await a.write("diary.md", "tuesday");
-    await a.sync();
-    setSystemTime(t0 + 2 * DAY);
-    await b.sync();
-    // Same bytes as template.md: the push reuses the stored chunk.
-    await b.write("copy.md", "shared text");
-    await b.vault.rename("template.md", "archive/template.md");
-    await b.sync();
-    setSystemTime(t0 + 10 * DAY);
-    await a.sync();
-    await a.write("diary.md", "wednesday");
-    await a.sync();
-
-    // Keep five days: commit 4 and the vault as it was after commit 3.
-    const plan = await planGc(
-      gcOptions(s),
-      { mode: "days", days: 5 },
-      t0 + 12 * DAY,
-    );
-    expect(plan.pruneBefore).toBe(3);
-    const monday = chunkId(vault.keys.id, enc("monday"));
-    expect(plan.chunksToDelete).toEqual([monday]);
-
-    const before = storedChunks(vaultId);
-    expect(before.size).toBe(4);
-    await runGc(gcOptions(s), plan, ADMIN_SECRET);
-    const after = storedChunks(vaultId);
-    expect([...before].filter((k) => !after.has(k))).toEqual([
-      chunkKey(vaultId, monday),
-    ]);
-    for (const key of await referencedChunks(s)) {
-      expect(after.has(key)).toBe(true);
-    }
-
-    // A fresh device starts from the cutoff checkpoint and syncs; so do both
-    // devices that were there.
-    const c = await addDevice(a.account);
-    await c.sync({ scan: true });
-    const expected = {
-      "archive/template.md": "shared text",
-      "copy.md": "shared text",
-      "diary.md": "wednesday",
-    };
-    expect(c.vault.snapshot()).toEqual(expected);
-    await c.write("diary.md", "thursday");
-    await c.sync();
-    await a.sync();
-    await b.sync();
-    const final = { ...expected, "diary.md": "thursday" };
-    expect(a.vault.snapshot()).toEqual(final);
-    expect(b.vault.snapshot()).toEqual(final);
   });
 });
 

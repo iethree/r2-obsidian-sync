@@ -13,6 +13,7 @@ import {
   TFolder,
 } from "obsidian";
 import {
+  deriveManagementKey,
   deriveVaultSubkeys,
   DecryptionError,
   generateDeviceKeyPair,
@@ -57,24 +58,28 @@ import { exclusionFilter } from "./exclusions.ts";
 import { HeadSocket } from "./head-socket.ts";
 import { ProgressNotices } from "./progress-notice.ts";
 import { SyncSession } from "./session.ts";
-import { type PluginSettings, isConfigured, loadSettings } from "./settings.ts";
+import {
+  hasRemovedSettings,
+  type PluginSettings,
+  isConfigured,
+  loadSettings,
+} from "./settings.ts";
 import {
   type SettingsSection,
   SyncSettingTab,
   builtInSections,
 } from "./settings-tab.ts";
 import { statusView, type StatusView } from "./status.ts";
+import { AutoCleanup } from "./sync/auto-cleanup.ts";
 import type { SyncEvent } from "./sync/engine.ts";
 import { SyncEngine } from "./sync/engine.ts";
-import type { GcOptions } from "./sync/gc.ts";
 import { HttpApiClient } from "./sync/http-api.ts";
 import { IndexedDbIndexStore } from "./sync/index-store.ts";
 import { ProgressMeter } from "./sync/progress.ts";
+import { systemClock } from "./sync/types.ts";
 import { type AbandonableTransport, requestUrlTransport } from "./transport.ts";
 import { registerBenchmarkCommand } from "./ui/benchmark-modal.ts";
 import { ConflictsModal, type ConflictEntry } from "./ui/conflicts-modal.ts";
-import { GcModal } from "./ui/gc-modal.ts";
-import { retentionSection } from "./ui/retention-section.ts";
 import { ConfirmDevicesModal } from "./ui/confirm-devices-modal.ts";
 import { SetupModal } from "./ui/setup-modal.ts";
 import { devicesSection } from "./ui/devices-section.ts";
@@ -114,12 +119,13 @@ export default class PrivateSyncPlugin extends Plugin {
   });
 
   override async onload(): Promise<void> {
-    this.settings = loadSettings(await this.loadData());
+    const data: unknown = await this.loadData();
+    this.settings = loadSettings(data);
+    if (hasRemovedSettings(data)) await this.saveSettings();
     this.rebuildExclusions();
     for (const section of builtInSections(this)) {
       this.registerSettingsSection(section);
     }
-    this.registerSettingsSection(retentionSection(this));
     this.registerSettingsSection(devicesSection(this));
 
     this.statusEl = this.addStatusBarItem();
@@ -154,15 +160,6 @@ export default class PrivateSyncPlugin extends Plugin {
       id: "setup",
       name: "Set up or change the synced vault",
       callback: () => this.openSetup(),
-    });
-    this.addCommand({
-      id: "clean-up",
-      name: "Clean up old versions",
-      checkCallback: (checking) => {
-        if (!this.unlocked) return false;
-        if (!checking) new GcModal(this.app, this).open();
-        return true;
-      },
     });
     this.addCommand({
       id: "show-conflicts",
@@ -281,8 +278,7 @@ export default class PrivateSyncPlugin extends Plugin {
   }
 
   /**
-   * Adds a section to the settings tab. Device pairing and retention add
-   * theirs here.
+   * Adds a section to the settings tab. Device pairing adds its own here.
    */
   registerSettingsSection(section: SettingsSection): void {
     const i = this.sections.findIndex((s) => s.id === section.id);
@@ -291,22 +287,12 @@ export default class PrivateSyncPlugin extends Plugin {
   }
 
   /**
-   * What GC needs, with its own copy of k_meta (the caller wipes it), or
-   * `null` while locked.
+   * The key that authorises cleanup on the server, for one request. Derived
+   * each time, so that no copy outlives a lock or a key rotation.
    */
-  gcOptions(): GcOptions | null {
-    const current = this.current;
-    if (!current) return null;
-    const s = this.settings;
-    return {
-      api: new HttpApiClient({
-        baseUrl: s.serverUrl,
-        deviceToken: s.deviceToken,
-        transport: this.transport,
-      }),
-      keys: { meta: current.keys.meta.slice() },
-      vaultId: s.vaultId,
-    };
+  private managementKey(): Uint8Array {
+    if (!this.mk) throw new Error("the vault is locked");
+    return deriveManagementKey(this.mk);
   }
 
   rebuildExclusions(): void {
@@ -403,10 +389,6 @@ export default class PrivateSyncPlugin extends Plugin {
             : `${event.path} was edited on another device after you deleted it; it was restored.`,
         );
       }
-    } else if (event.type === "reloaded") {
-      new Notice(
-        `Old history was cleaned up on the server, so sync caught up from the checkpoint at commit ${event.seq}.`,
-      );
     } else if (event.type === "rollback") {
       new Notice(
         `Sync stopped: the server reports fewer commits (${event.head}) than this device has seen (${event.highestSeq}). It may have lost data.`,
@@ -872,7 +854,6 @@ export default class PrivateSyncPlugin extends Plugin {
           maxWaitMs: s.debounceMaxWaitMs,
         },
         padme: s.padding,
-        checkpointInterval: s.checkpointInterval,
         isExcluded: (path) => this.isExcluded(path),
         // No conflictResolver: the engine's default applies (the three-way
         // text merge, else a conflict copy; plan §4.3). onSyncEvent reports it.
@@ -887,9 +868,21 @@ export default class PrivateSyncPlugin extends Plugin {
       deviceToken: s.deviceToken,
       onHead: (head) => session?.onHead(head),
     });
+    const cleanup = new AutoCleanup({
+      engine,
+      api,
+      keys: { meta: keys.meta.slice() },
+      vaultId: s.vaultId,
+      managementKey: () => this.managementKey(),
+      isExcluded: (path) => this.isExcluded(path),
+      clock: systemClock,
+      onProblem: (message) => new Notice(message, 0),
+      onError: (error) => console.warn("privatesync: cleanup failed", error),
+    });
     session = new SyncSession({
       engine,
       socket,
+      cleanup,
       scanOnTick: () => this.settings.syncConfig,
       onChange: () => this.refreshStatus(),
       onEvent: (event) => this.onSyncEvent(event),

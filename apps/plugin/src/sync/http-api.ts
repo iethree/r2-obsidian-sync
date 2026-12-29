@@ -3,8 +3,8 @@
 // `fetchTransport` works anywhere `fetch` does.
 
 import {
-  ADMIN_SECRET_HEADER,
   type ChunkBatch,
+  CleanupStatusResponse,
   CommitConflictResponse,
   CommitMissingChunksResponse,
   decodeChunkBatch,
@@ -12,8 +12,9 @@ import {
   type GcRequest,
   GcResponse,
   LatestCheckpointResponse,
-  ListCheckpointsResponse,
+  ListChunksResponse,
   ListCommitsResponse,
+  MANAGEMENT_PROOF_HEADER,
   MAX_BATCH_BYTES,
   MAX_CHECKPOINT_OBJECT_BYTES,
   MAX_CHUNK_OBJECT_BYTES,
@@ -24,7 +25,12 @@ import {
   PutChunkResponse,
   routes,
 } from "@privatesync/protocol";
-import { ApiError, type GcApiClient, type PushCommitResult } from "./api.ts";
+import {
+  ApiError,
+  type CleanupApiClient,
+  type PushCommitResult,
+} from "./api.ts";
+import { managementProof } from "./management.ts";
 
 export interface HttpRequest {
   method: "GET" | "POST" | "PUT" | "DELETE";
@@ -70,6 +76,8 @@ export interface HttpApiClientOptions {
   baseUrl: string;
   deviceToken: string;
   transport?: HttpTransport;
+  /** The clock management proofs carry. */
+  now?: () => number;
 }
 
 const decoder = new TextDecoder();
@@ -78,7 +86,7 @@ interface Schema<T> {
   parse(value: unknown): T;
 }
 
-export class HttpApiClient implements GcApiClient {
+export class HttpApiClient implements CleanupApiClient {
   private readonly baseUrl: string;
   private readonly transport: HttpTransport;
 
@@ -162,14 +170,27 @@ export class HttpApiClient implements GcApiClient {
     this.ok(await this.send("PUT", routes.checkpoint(vaultId, seq), envelope));
   }
 
-  async listCheckpoints(vaultId: string) {
-    const res = await this.send("GET", routes.checkpoints(vaultId));
-    return this.json(res, ListCheckpointsResponse).checkpoints;
+  async cleanupStatus(vaultId: string) {
+    const res = await this.send("GET", routes.cleanup(vaultId));
+    return this.json(res, CleanupStatusResponse);
   }
 
-  async gc(vaultId: string, request: GcRequest, adminSecret: string) {
-    const res = await this.send("POST", routes.gc(vaultId), request, {
-      headers: { [ADMIN_SECRET_HEADER]: adminSecret },
+  async listChunks(vaultId: string, cursor?: string) {
+    const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+    const res = await this.send("GET", routes.chunks(vaultId) + query);
+    return this.json(res, ListChunksResponse);
+  }
+
+  async gc(vaultId: string, request: GcRequest, managementKey: Uint8Array) {
+    const path = routes.gc(vaultId);
+    const proof = managementProof(managementKey, {
+      method: "POST",
+      path,
+      body: JSON.stringify(request),
+      timestamp: (this.options.now ?? Date.now)(),
+    });
+    const res = await this.send("POST", path, request, {
+      headers: { [MANAGEMENT_PROOF_HEADER]: proof },
     });
     return this.json(res, GcResponse);
   }

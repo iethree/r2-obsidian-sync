@@ -8,7 +8,7 @@ Based on the **Spec** doc. The spec's requirements and how this plan meets each 
 | End-to-end encryption, post-quantum | All content and file names are encrypted on the device. Keys are wrapped with a hybrid ML-KEM-768 + X25519 KEM (X-Wing) and with a passphrase put through Argon2id. Data is encrypted with 256-bit symmetric keys (XChaCha20-Poly1305) |
 | Obsidian plugin, automatic backup on change with a debounce | Vault events go into a debounced queue, which is encrypted, uploaded and committed in batches |
 | Multiple vaults | Each vault has its own ID, its own key and its own Durable Object. One account holds many vaults |
-| Only the latest version of each file | Devices sync to the latest version, and the plugin offers no way to get an old one back. The server still stores old versions until GC deletes them (§4.4) |
+| Only the latest version of each file | Devices sync to the latest version, and the server keeps nothing older: the plugin removes replaced versions in the background (§4.4) |
 | Obsidian mobile | Pure TypeScript with no Node APIs, `isDesktopOnly: false`, HTTP through `requestUrl`, and chunks of bounded size |
 
 ---
@@ -38,14 +38,20 @@ Based on the **Spec** doc. The spec's requirements and how this plan meets each 
 **Why a Worker, not direct S3 access from the plugin.**
 - R2 credentials with write access would otherwise sit on every device, including phones.
 - A Durable Object gives a single writer for each vault. Commits get a strict order with compare-and-append, which conflict detection needs.
-- The server can enforce append-only writes. A stolen device token can then read ciphertext and add data, but cannot destroy what is stored. Deletion needs the admin secret (see §5).
+- The server can enforce append-only writes. A stolen device token can then read ciphertext and add data, but cannot destroy what is stored. Deletion needs a management proof, made from the master key (§3.2, §4.4).
 - WebSocket hibernation pushes "new head" notifications to open devices cheaply.
 
 Cost: one small Worker deployment. That fits easily within a personal Workers plan.
 
 ## 2. Threat model
 
-**Protects against:** compromise of Cloudflare, R2 or the Worker; network attackers; and "harvest now, decrypt later" by a future quantum adversary. Content and file names stay confidential and tamper-evident. A compromised Worker cannot get MK wrapped to a key of its own: devices wrap MK only to keys in the device registry (§3.2), which only an MK holder can change, and refuse a device list that has more. A stolen device token (from a device's `data.json`) cannot change keys, wraps or devices: those writes also need a management proof made from MK.
+**Protects against:** compromise of Cloudflare, R2 or the Worker; network attackers; and "harvest now, decrypt later" by a future quantum adversary. Content and file names stay confidential and tamper-evident. A compromised Worker cannot get MK wrapped to a key of its own: devices wrap MK only to keys in the device registry (§3.2), which only an MK holder can change, and refuse a device list that has more. A stolen device token (from a device's `data.json`) cannot change keys, wraps or devices, or delete anything: those requests also need a management proof made from MK.
+
+**Cleanup and its key.** Cleanup (§4.4) deletes data for good, and the server has no older version to fall back on. What stands between an attacker and that:
+- *The key.* Cleanup runs unattended, so the plugin must be able to make management proofs while the vault is unlocked. It holds MK in memory then anyway (pairing and rotation need it), and forgets it on lock. For each cleanup request it derives the management key from MK, makes one proof and wipes the derived key. Neither key is written to disk, and `ADMIN_SECRET` no longer authorises any deletion. So cleanup adds no secret to an unlocked device; a compromised one can delete the vault's data, as it already could by syncing deletions.
+- *A stolen device token* cannot prune or delete. It can add data: garbage chunks, commits that do not decrypt, or garbage in the place of a checkpoint. A device reads a checkpoint back, decrypts it and compares it with the log before anything is deleted, so garbage stops that cleanup, and the user is told. The thief can hold up cleanup like this, and use up storage and quotas, until the token is revoked. Chunks they upload are removed as leftovers after 3 days.
+- *The server* can always delete or withhold what it stores, and it holds the management key, so proofs do not protect against it. It cannot make a device accept a false checkpoint. It can lie about which chunks it has; it could just as well delete them.
+- *Mistakes.* There is no undo. A deletion or an overwrite that syncs is final once a cleanup has run, usually within a day. Only Obsidian's trash and File recovery, on each device, or a separate backup can help.
 
 **Does not protect against:**
 - A compromised unlocked device.
@@ -82,7 +88,7 @@ device X-Wing keypair ──encaps(MK)──────────────
 - **Keyring** (stored in AccountDO): `{v:1, kdf:{alg,m,t,p,salt}, wrappedMK, recoveryWrappedMK?, deviceRegistry?}`. The KDF parameters travel with the keyring, so they can be retuned for mobile without breaking existing data.
 - **Device wraps**: `{deviceId, xwingPublicKey, kemCiphertext, wrappedMK}`. A device keeps its X-Wing secret seed locally. Use Obsidian's secret storage API if the installed version has one; otherwise ask for the passphrase each time the app starts (a setting).
 - **Device registry**: `{v:1, version, devices:[{deviceId, xwingPublicKey, addedAt}]}`, sealed under `HKDF(MK, "r2os/v1/device-registry")` and stored in the keyring as `deviceRegistry`. It lists the keys the account's own devices authorised to hold a wrap of MK. Pairing adds the new device (after its key proof checks out), revoking removes it, a device that makes a new key replaces its entry, and rotation re-seals it under the new MK. Every wrap of MK to another device's key goes to a key in the registry, never to one only the Worker lists. A rotation refuses, sending nothing, if the Worker lists a wrapped device the registry does not authorise. `version` only goes up (across rotations too); each device keeps the highest it has seen in `data.json` and refuses a lower one, or a missing registry once it has seen one. Accounts made before the registry get one on the first unlock after the update, from the devices the user confirms (trust on first use).
-- **Management key**: `HKDF(MK, "r2os/v1/management")`. The Worker stores it (it reveals nothing about MK) and accepts `PUT /v1/keyring`, `POST /v1/keyring/rotate`, `PUT /v1/devices/:id` and `DELETE /v1/devices/:id` only with an `X-R2OS-Management: <ms>.<nonce>.<hmac>` header: HMAC-SHA256 under the key over the method, path, body hash, time and nonce. It allows ±5 minutes of clock skew and accepts each nonce once. The first keyring write sets the key; rotation replaces it with the new MK's in the same transaction. An MK-derived key rather than `ADMIN_SECRET` because the device already holds MK while unlocked, so pairing, revoking and rotating need nothing more from the user, and pairing keeps the admin secret off other devices.
+- **Management key**: `HKDF(MK, "r2os/v1/management")`. The Worker stores it (it reveals nothing about MK) and accepts `PUT /v1/keyring`, `POST /v1/keyring/rotate`, `PUT /v1/devices/:id`, `DELETE /v1/devices/:id` and `POST /v1/vaults/:v/gc` only with an `X-R2OS-Management: <ms>.<nonce>.<hmac>` header: HMAC-SHA256 under the key over the method, path, body hash, time and nonce. It allows ±5 minutes of clock skew and accepts each nonce once. The first keyring write sets the key; rotation replaces it with the new MK's in the same transaction. An MK-derived key rather than `ADMIN_SECRET` because the device already holds MK while unlocked, so pairing, revoking, rotating and cleaning up need nothing more from the user, and the admin secret stays off other devices. The Worker refuses these requests with 403 for an account that has no management key yet.
 - **Revoking a device:** remove it from the registry, delete its wrap and token, then rotate MK. Only the vault keys get rewrapped; no data is re-encrypted.
 - **Losing the passphrase:** paired devices can still unlock. Losing every device and the passphrase loses the data. Setup shows this warning and offers a printable recovery key: a random 256-bit key that wraps MK as one more keyring entry.
 
@@ -118,9 +124,9 @@ A decrypted commit:
     { op: "delete", path, prevSha256 },
     { op: "rename", from, to, prevSha256 } ] }
 ```
-- **Push:** `POST /commits {baseSeq, payload, chunks}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries. `chunks` lists, in plaintext, exactly the chunk IDs the commit references (the server sees them as R2 keys anyway). VaultDO also requires each to be stored and not being deleted by GC, in the same transaction as the append; otherwise it returns `409 missing_chunks {ids}` and the client uploads them and retries. Readers reject a commit whose list differs from its decrypted changes.
-- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. Up to 8 download requests run at once across files; small chunks share a request (§5.1, `chunks/batch`) and large ones get their own. Meanwhile the files being downloaded take at most 32 MiB of memory together (a file that needs more is downloaded alone). Files may finish in any order, but they are applied to the vault one at a time. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done.
-- **Checkpoints:** every N commits (for example 500), or when the client chooses, it uploads an encrypted full snapshot `{seq, files:{path→fileVersion}}` to R2. A new device downloads the latest checkpoint and replays the commits after it.
+- **Push:** `POST /commits {baseSeq, payload, chunks}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries. `chunks` lists, in plaintext, exactly the chunk IDs the commit references (the server sees them as R2 keys anyway). VaultDO also requires each to be stored and not being deleted by a cleanup, in the same transaction as the append; otherwise it returns `409 missing_chunks {ids}` and the client uploads them and retries. Readers reject a commit whose list differs from its decrypted changes.
+- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. Up to 8 download requests run at once across files; small chunks share a request (§5.1, `chunks/batch`) and large ones get their own. Meanwhile the files being downloaded take at most 32 MiB of memory together (a file that needs more is downloaded alone). Files may finish in any order, but they are applied to the vault one at a time. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done. A version can be replaced and cleaned up while a device downloads it. The device then gets a 404 (or a 410 for the commits), plans again from the newest state, up to 5 plans in one pull, and downloads the newer version. If there is no newer state, the content is really lost, and the pull fails with the name of the file.
+- **Checkpoints:** at each cleanup (§4.4), and every 500 commits in case cleanup is held up, a client uploads an encrypted full snapshot `{seq, files:{path→fileVersion}}` to R2. A new device downloads the latest checkpoint and replays the commits after it.
 - **Rollback detection:** the client stores the highest `seq` it has seen and warns if the server later reports a lower head.
 
 ### 4.2 Local state (in the plugin's IndexedDB, keyed by vault ID)
@@ -131,23 +137,47 @@ A decrypted commit:
 
 ### 4.3 Conflicts
 A remote change conflicts when its `prevSha256` differs from the local `syncedSha256` **and** the file also has a local change not yet pushed.
-- **Text files** (`.md`, `.canvas`, `.txt`, `.json`): try a three-way merge with `node-diff3` (pure JS). The base version is the one kept on the device (§4.2). If it is missing, the device tries the server, which has it until GC deletes it, and then treats the merge as failed. A clean merge is committed as normal.
+- **Text files** (`.md`, `.canvas`, `.txt`, `.json`): try a three-way merge with `node-diff3` (pure JS). The base version is the one kept on the device (§4.2). If it is missing, the device tries the server, which has it until a cleanup deletes it, and then treats the merge as failed. A clean merge is committed as normal.
 - **Anything else, or a failed merge:** keep the local version and write the remote one as `name (conflict <device> <yyyy-mm-dd hh.mm>).ext`. Show a notice.
 - **Delete against a modify:** the modify wins and the file is restored.
 
-### 4.4 Garbage collection and retention
-The server cannot read commits, so GC runs on the client:
-1. Choose the commits to keep (default: all of them, with a configurable retention).
-2. Compute the set of chunks still in use.
-3. Call `POST /gc` with the chunk IDs to delete and the head the client read. This needs the admin secret. VaultDO marks the chunks before R2 deletes them, so commits listing them get `409 missing_chunks`. It keeps chunks that a commit after that head lists. Other devices need not be idle.
+### 4.4 Cleanup: only the latest version is kept
+The server keeps the latest version of each file and nothing older. It cannot read commits, so a device works out what is unused, in the background after a sync. There is no setting and no button. Nothing older is kept to fall back on, so everything is checked first, and when in doubt nothing is deleted.
 
-Commits older than the oldest checkpoint kept can then be pruned.
+**Steps**, at the head H of a device that has caught up (no unfinished pull, no commits it knows of and has not applied, all merge bases stored):
+1. Fold the files at H from the server's log alone: the checkpoint the log starts at, plus the commits up to H. Compare them with the device's own index.
+2. Upload that as the checkpoint for H, unless there is one. Read it back, decrypt it and compare it with the fold.
+3. List the chunks in R2 and check that every chunk of the checkpoint is there and not being deleted. The rest are candidates: chunks last listed by a commit up to H, and chunks no commit lists that are at least 3 days old.
+4. `prune`: delete the commits before H and the older checkpoints, 1,000 commits a request. The Worker first checks that the checkpoint for H is recorded and in R2. From the first request on, readers get 410 `commits_pruned` and start from the checkpoint, so nobody sees a log with a gap.
+5. `delete`: delete the candidates, 500 a request. The Worker accepts this only while the log is pruned up to exactly H.
+6. `finish`: record that this cleanup is done, or that something is left.
+
+If a check in steps 1 to 3 fails, nothing has been deleted, and the user is told in plain words. The device tries again after 24 hours.
+
+**Interruptions.** Until step 4 nothing is lost. After it, only garbage is left, and any later cleanup finds it by listing R2, on any device and also at a later seq. Nothing about a cleanup in progress needs to be remembered.
+
+**Several devices.** VaultDO keeps a registry of stored chunks, with the last commit that lists each one. In one transaction, `delete` drops the candidates that a commit after H lists and marks the others, before R2 deletes them. From then on a commit that lists a marked or deleted chunk gets `409 missing_chunks`, and the pushing device uploads it again. If a commit after H does not say which chunks it uses (from an old plugin), `delete` is refused, and the next cleanup starts after that commit. Two cleanups at once are safe: one that finds the log pruned past its H stops. A device that downloads a version just as it is replaced plans again (§4.1). A device that was offline for long gets 410, starts from the checkpoint and keeps its unpushed edits, which merge with the bases it holds (§4.2).
+
+**Leftovers.** A chunk whose push never committed is in no commit. The Worker records the time of the last upload or repeat of it, and deletes it only 3 days after that, whatever the client says. That is far longer than an upload takes. If a device is offline in the middle of a push for longer, it asks which chunks are missing when it goes on, and its commit is refused until they are all there.
+
+**When.** `GET /cleanup` tells how many commits there were since the last cleanup and how long ago that was, so the triggers hold for the vault and not per device:
+
+| Since the last cleanup | Next one |
+|---|---|
+| 200 commits or more | After at least 1 hour |
+| 1 to 199 commits | After 24 hours |
+| None | After 7 days (leftovers only) |
+| It is unfinished | After 6 hours |
+
+A checkpoint lists every file, so it is not written after every edit: at most hourly, and at least 200 commits apart when more often than daily. A small vault edited all day is cleaned up a few times a day; one that is hardly used, within about a day of a change. Each device looks 10 to 120 s after its first sync and then every 22 to 38 min, at random, so that they do not start together.
+
+**Limits.** One cleanup prunes at most 5,000 commits and deletes at most 3,000 chunks, which writes about 17,000 rows. An unfinished one runs at most four times a day, so it stays below the 100,000 rows a day that the Free plan allows an account's Durable Objects. The first cleanup of a vault with a long history takes several rounds.
 
 ## 5. Worker (`apps/worker`)
 
 Built with Wrangler, a plain-fetch router, the R2 binding `BUCKET`, the Durable Objects `AccountDO` and `VaultDO` (SQLite-backed), and the secret `ADMIN_SECRET`. Wrangler is used for dev and deploy only. Tests use `bun test` (see 5.2).
 
-### 5.1 API (v1; every route needs `Authorization: Bearer <deviceToken>` except enrolment; keyring writes, rotation and device writes also need a management proof, §3.2)
+### 5.1 API (v1; every route needs `Authorization: Bearer <deviceToken>` except enrolment; keyring writes, rotation, device writes and `gc` also need a management proof, §3.2)
 | Route | Purpose |
 |---|---|
 | `POST /v1/enroll` | Exchanges `ADMIN_SECRET` (first device) or a one-time pairing code (later devices) for a device token. The token is stored hashed |
@@ -162,14 +192,16 @@ Built with Wrangler, a plain-fetch router, the R2 binding `BUCKET`, the Durable 
 | `POST /v1/vaults/:v/commits`, `GET …?after=` | Commit log |
 | `PUT/GET /v1/vaults/:v/checkpoints[/latest]` | Snapshots |
 | `GET /v1/vaults/:v/ws` | Hibernating WebSocket that sends `{"head": n}` |
-| `POST /v1/vaults/:v/gc` | Deletes unused chunks. Needs `ADMIN_SECRET` as well as a device token |
+| `GET /v1/vaults/:v/chunks?cursor=` | The chunks in R2, up to 1000 a page: ID, age, the last commit that lists it, whether it is being deleted |
+| `GET /v1/vaults/:v/cleanup` | The head, where the log starts, and when and up to where the last cleanup ran |
+| `POST /v1/vaults/:v/gc` | One step of a cleanup: `prune`, `delete` or `finish` (§4.4). Needs a management proof |
 
 R2 keys: `vaults/<vaultId>/chunks/<id[0:2]>/<id>` and `vaults/<vaultId>/checkpoints/<seq>`.
 
 ### 5.2 Other details
 - **CORS:** allow the Obsidian origins (`app://obsidian.md`, `capacitor://localhost`, `http://localhost`) for the WebSocket. `requestUrl` is not subject to CORS.
 - **Batch reads:** the `chunks/batch` response has one record per requested ID (`packages/protocol/src/chunk-batch.ts`): the chunk with its length, or that it is missing, or that the Worker left it out. It leaves a chunk out when the response would pass 2 MiB, or when R2 fails to read it; the client asks for those again. The limits follow from [those of Workers](https://developers.cloudflare.com/workers/platform/limits/), which the Free plan sets at 50 subrequests, 6 connections waiting for a response and 10 ms of CPU time per request, and 128 MB of memory per isolate. So 48 R2 reads and two Durable Object calls (token, vault) make 50, 6 reads run at once, and the response is small enough to build in memory. A Worker without the route answers 405, and the client then uses single requests until it restarts.
-- **Tests:** `bun test`. Write the DO and route logic against small interfaces: a SQL executor, a blob store, a clock. Tests run that logic with fakes (`bun:sqlite` standing in for DO SQLite, an in-memory R2). Cover auth, append-only rules, 409 on a stale `baseSeq`, chunk write-once, GC authorisation and WebSocket notification. Optionally add a smoke test through Miniflare or `wrangler dev`.
+- **Tests:** `bun test`. Write the DO and route logic against small interfaces: a SQL executor, a blob store, a clock. Tests run that logic with fakes (`bun:sqlite` standing in for DO SQLite, an in-memory R2). Cover auth, append-only rules, 409 on a stale `baseSeq`, chunk write-once, cleanup authorisation and WebSocket notification. Optionally add a smoke test through Miniflare or `wrangler dev`.
 
 ## 6. Plugin (`apps/plugin`)
 
@@ -202,8 +234,8 @@ Changes are applied through the vault API (`vault.modifyBinary`, `vault.createBi
 ### 6.5 UI
 - **Status bar:** synced, syncing, offline, locked or conflict.
 - **Commands:** sync now, lock.
-- **No version history:** a deleted or overwritten file cannot be recovered from the server. Obsidian's own trash and File recovery are the only fallback.
-- **Settings:** debounce, excluded paths, config sync, padding, retention and GC, devices (pair or revoke).
+- **No version history:** a deleted or overwritten file cannot be recovered from the server, and old versions are removed from it without a setting or a button. A notice appears only if a check before a deletion fails. Obsidian's own trash and File recovery are the only fallback.
+- **Settings:** debounce, excluded paths, config sync, padding, devices (pair or revoke).
 
 ### 6.6 Mobile rules
 - No `fs`, `path`, `Buffer` or `crypto` imports from Node. A test or check script fails if the plugin, `crypto` or `protocol` sources (or the plugin bundle) import Node built-ins.
@@ -235,12 +267,12 @@ The sync engine has no dependency on Obsidian. It talks to a `VaultAdapter` inte
 | 2 | `crypto`: key hierarchy, X-Wing hybrid KEM, Argon2id, AEAD envelope, HKDF subkeys, chunk IDs, tests and benchmark | 1 | M |
 | 3 | `protocol`: schemas and types for keyring, device wrap, vault record, commit, checkpoint and API payloads | 1 | S |
 | 4 | Worker: AccountDO (enrolment, tokens, keyring, devices, vault registry) | 3 | M |
-| 5 | Worker: VaultDO commit log, R2 chunks, checkpoints, WebSocket, GC endpoint | 3, 4 | M |
+| 5 | Worker: VaultDO commit log, R2 chunks, checkpoints, WebSocket, cleanup endpoint | 3, 4 | M |
 | 6 | Sync engine core with no Obsidian dependency: local index, chunk/encrypt/upload, commits, pull and apply, tested against a fake server | 2, 3 | L |
 | 7 | Conflict handling: three-way merge for text, conflict copies, delete against modify | 6 | M |
 | 8 | Obsidian plugin shell: setup and unlock, watcher with debounce, status bar, settings, mobile-safe build | 6 | M |
 | 10 | Device pairing (X-Wing wrap with a pairing code), revocation and MK rotation | 4, 8 | M |
-| 11 | Checkpoints, retention and client-driven GC | 5, 6 | M |
+| 11 | Checkpoints and client-driven cleanup | 5, 6 | M |
 | 12 | End-to-end tests with two devices against the Worker | 5, 7 | M |
 | 13 | Mobile hardening on real iOS and Android devices; Argon2 parameter tuning | 8 | S |
 | 14 | Deploy docs: creating the R2 bucket, `wrangler deploy`, secrets, installing the plugin (BRAT/manual) | 5, 8 | XS |
@@ -251,6 +283,6 @@ Cards 2 and 3 can run in parallel after card 1. So can 4/5 and 6, and later 10 a
 
 1. **Sync or backup:** the plan assumes full two-way sync between devices, including mobile. Is a one-way backup with restore enough?
 2. **Config sync:** should `.obsidian/` settings, themes and plugins sync? The plan has it opt-in and off by default.
-3. **Retention:** keep every version forever (the default), or thin it out, for example to all versions for 30 days and one a day after that?
+3. **Retention:** decided. The server keeps only the latest version of each file (§4.4).
 4. **Unlocking:** remember the device key, which needs secret storage or else lives in plugin storage, or ask for the passphrase every time the app starts?
 5. **Architecture:** is a Worker with Durable Objects acceptable? The alternative is the plugin talking straight to R2 with S3 credentials: simpler to deploy, but weaker (see §1).

@@ -32,12 +32,13 @@ are imported by relative path, because neither app's package exports them.
 
 ## Files
 
-| File               | What it holds                                                                    |
-| ------------------ | -------------------------------------------------------------------------------- |
-| `src/worker.ts`    | `InProcessWorker`: one deployment with its bindings, a request log, a transport  |
-| `src/account.ts`   | The setup flows a device runs (plan §6.1), with the plugin's account client      |
-| `src/device.ts`    | `Device`: a `MemoryVault` and a `SyncEngine` wired together like the plugin does |
-| `src/sync.test.ts` | The scenarios                                                                    |
+| File                  | What it holds                                                                    |
+| --------------------- | -------------------------------------------------------------------------------- |
+| `src/worker.ts`       | `InProcessWorker`: one deployment with its bindings, a request log, a transport  |
+| `src/account.ts`      | The setup flows a device runs (plan §6.1), with the plugin's account client      |
+| `src/device.ts`       | `Device`: a `MemoryVault` and a `SyncEngine` wired together like the plugin does |
+| `src/sync.test.ts`    | The scenarios                                                                    |
+| `src/cleanup.test.ts` | The scenarios for cleanup                                                        |
 
 ## Scenarios
 
@@ -58,20 +59,30 @@ are imported by relative path, because neither app's package exports them.
   same note (the download is held in the transport) is kept: the local file
   keeps the save, the other edit becomes a conflict copy, and the save reaches
   the server.
-- A fresh device starts from the latest checkpoint after GC pruned every commit
-  before it, merges with a file it already had, and keeps syncing. The engine
+- A fresh device starts from the latest checkpoint after the commits before it
+  were pruned, merges with a file it already had, and keeps syncing. The engine
   wrote that checkpoint itself (every 5 commits in this test).
-- GC runs between a device's missing-chunk check and its commit, deleting a
-  chunk the device reused without uploading. VaultDO refuses the commit with
-  409 `missing_chunks`; the device uploads the chunk again and the retry
-  lands, so every device (and a fresh one) can read the file.
-- A device that fell behind gets 410 `commits_pruned` after GC (`planGc` and
-  `runGc` with the admin secret), reloads the engine's latest checkpoint, keeps
-  its offline edit and syncs on.
-- GC with a five-day retention deletes only the chunk of a dropped version. A
-  chunk that a kept version shares (deduplicated) survives, and so does the
-  chunk of a renamed file. Every chunk a stored commit or checkpoint uses is
-  still in R2, and fresh and existing devices keep syncing.
+- Cleanup (`cleanup.test.ts`) leaves only the latest versions in R2 and in the
+  log. After each scenario, a fresh device must rebuild every file, and the
+  bucket must hold exactly the chunks of those files. Covered are:
+  - a device that was offline for a long time: it gets 410, reloads from the
+    checkpoint, and keeps and merges its offline edits;
+  - a bare device token, the admin secret the old way, and a guessed key: each
+    is refused, and nothing is deleted;
+  - garbage in the checkpoint's place, and a chunk lost from R2: the cleanup
+    stops before it deletes;
+  - a cleanup between a device's missing-chunk check and its commit: VaultDO
+    refuses the commit with 409 `missing_chunks`, and the device uploads the
+    chunk again;
+  - two devices cleaning up at once;
+  - leftovers of a push that stopped half way: kept while young, then removed;
+  - a vault from before chunk lists, with a long history;
+  - each request of a cleanup lost in turn, before or after the Worker acted on
+    it, and an R2 delete that fails;
+  - random histories: three devices edit, rename, delete, go offline, sync and
+    clean up at random, some of it at the same moment. No unpushed edit may be
+    lost. `CLEANUP_SEEDS=1500 bun test tests/e2e/src/cleanup.test.ts` runs more
+    of them than the default 40.
 - A device revoked with `DELETE /v1/devices/:id` gets 401 from every route,
   keeps its unsynced changes queued, and its pairing codes stop working. The
   other device carries on.

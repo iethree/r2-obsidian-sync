@@ -235,10 +235,31 @@ unlock again. Keys are never written to `data.json`.
 
 ## Deleted and overwritten files
 
-**A deleted or overwritten file can't be recovered from the server.** The plugin
-syncs only the latest version of each file and has no way to get an older one
-back. The server may still store old encrypted versions until you run "Clean up
-old versions", but you can't open or restore them.
+**A deleted or overwritten file can't be recovered from the server.** The server
+keeps only the latest version of each file. The plugin removes older versions
+from it for good, in the background, usually within a day. There is no setting
+or button for this, and no way to get an older version back.
+
+A device that was offline for a long time catches up from the latest versions
+and keeps its own changes that were not synced yet.
+
+Before it deletes anything, the plugin checks that the server has a complete and
+readable copy of the latest version of every file. If something is wrong, it
+deletes nothing and shows a notice that starts with "Old versions were not
+cleaned up". Syncing goes on, and the plugin tries again a day later. What the
+notice can say:
+
+- **The server has lost part of the content of a file.** The copy on your
+  device is not affected. Edit the note, even by one character, so that its
+  content is uploaded again. If it is a file you can't edit, such as an image,
+  put it in a zip file in the vault and delete the original. An unchanged copy
+  under another name doesn't help: the server believes it has that content.
+- **The list of files stored on the server is not the one this device made.**
+  Someone may be using the access of one of your devices. Check Settings >
+  Devices and revoke any device you don't know or no longer have.
+- **The server's log is damaged, changes are missing from it, or it disagrees
+  with this device.** Don't delete your local files: they may be the only good
+  copy. Back up the vault folder first.
 
 A deletion or an overwrite also syncs to your other devices. The only fallback
 is what Obsidian itself keeps on each device:

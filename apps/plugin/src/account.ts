@@ -3,8 +3,6 @@
 // engine's `HttpApiClient`. No Obsidian dependency, so it is tested with a
 // fake server.
 
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   DecryptionError,
   deriveManagementKey,
@@ -14,7 +12,6 @@ import {
   generateRecoveryKey,
   generateVaultKey,
   type KdfParams,
-  managementMac,
   newKdfParams,
   open,
   randomBytes,
@@ -36,7 +33,6 @@ import {
   EnrollResponse,
   ErrorResponse,
   FORMAT_VERSION,
-  formatManagementProof,
   GetDeviceResponse,
   GetKeyringResponse,
   type Keyring,
@@ -44,7 +40,6 @@ import {
   ListDevicesResponse,
   ListVaultsResponse,
   MANAGEMENT_PROOF_HEADER,
-  managementProofMessage,
   PutKeyringResponse,
   type RotateKeyringRequest,
   RotateKeyringResponse,
@@ -59,6 +54,7 @@ import type {
   HttpResponse,
   HttpTransport,
 } from "./sync/http-api.ts";
+import { managementProof } from "./sync/management.ts";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -246,40 +242,18 @@ export class AccountClient {
     const text = body === undefined ? undefined : JSON.stringify(body);
     if (text !== undefined) headers["Content-Type"] = "application/json";
     if (managementKey) {
-      headers[MANAGEMENT_PROOF_HEADER] = this.managementProof(
-        managementKey,
+      headers[MANAGEMENT_PROOF_HEADER] = managementProof(managementKey, {
         method,
         path,
-        text ?? "",
-      );
+        body: text ?? "",
+        timestamp: this.now(),
+      });
     }
     return this.transport({
       method,
       url: this.serverUrl + path,
       headers,
       body: text,
-    });
-  }
-
-  private managementProof(
-    key: Uint8Array,
-    method: string,
-    path: string,
-    body: string,
-  ): string {
-    const timestamp = this.now();
-    const nonce = bytesToBase64Url(randomBytes(16));
-    const message = managementProofMessage({
-      method,
-      path,
-      bodySha256: bytesToHex(sha256(encoder.encode(body))),
-      timestamp,
-      nonce,
-    });
-    return formatManagementProof({
-      timestamp,
-      nonce,
-      mac: bytesToBase64Url(managementMac(key, message)),
     });
   }
 }

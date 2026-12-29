@@ -43,7 +43,6 @@ runtime only connect those modules to Obsidian.
 | `progress-notice.ts`  | Notices for long syncs: live on mobile, a summary everywhere                    |
 | `settings.ts`         | `data.json`: defaults and validation                                            |
 | `settings-tab.ts`     | The settings tab, built from sections                                           |
-| `gc-summary.ts`       | The text of the cleanup (GC) dry run and result                                 |
 | `ui/`                 | Setup, unlock, conflicts, cleanup, pairing, rotation, benchmark modals          |
 | `testing/`            | `FakeAccountServer`: the account routes in memory, for the tests                |
 
@@ -98,7 +97,8 @@ runtime only connect those modules to Obsidian.
   unlocks and the user confirms its devices (`ui/confirm-devices-modal.ts`).
 - **Management proofs**: keyring writes, rotation and device wrap writes and
   deletes carry an HMAC under HKDF(MK, "r2os/v1/management")
-  (`AccountClient` makes it), so they need MK, not only the device token.
+  (`AccountClient` makes it), so they need MK, not only the device token. So
+  does deleting old versions (Cleanup below).
 - **Revocation and rotation** (Settings > Devices, while unlocked): "Revoke"
   removes the device from the registry, deletes its token and wrap, then
   opens the rotation dialog. Rotating
@@ -142,18 +142,20 @@ runtime only connect those modules to Obsidian.
   `fileManager.renameFile`. The device that made the rename already updated
   the links, and those edits arrive as commits of their own. Deletes go
   through `fileManager.trashFile`, so they follow the user's trash setting.
-- **History and cleanup** (`ui/retention-section.ts`, `ui/gc-modal.ts`): the
-  checkpoint interval (default 500 commits), the retention policy (every
-  version, the default, or every version from the last N days) and the
-  "Clean up old versions" command. The command shows a dry run first.
-  Deleting asks for the server's admin secret, which lives only in the
-  modal and is never saved. See `src/sync/README.md` for how GC works.
+- **Cleanup** (`src/sync/auto-cleanup.ts`): removes old versions from the server
+  in the background. `SyncSession` pokes it after each sync that worked, unless
+  the app is in the background. It has no settings and no command; the ones
+  earlier versions had are removed from `data.json` at the first start. The
+  user sees something only if a check before a deletion fails: a notice that
+  stays, once per message. The proofs it needs come from MK, which
+  `main.ts` holds while unlocked: `managementKey()` derives the key for each
+  request, and it is wiped after use. See `src/sync/README.md` for how cleanup
+  works.
 
 ## Extension points
 
 - **Settings sections**: `plugin.registerSettingsSection({id, title, order,
-display})`. The built-in sections use orders 0 to 30, Devices uses 60 and
-  History and cleanup uses 70.
+display})`. The built-in sections use orders 0 to 30, and Devices uses 60.
 - **Conflicts**: `main.ts` passes no `conflictResolver` to `SyncEngine.open`,
   so the engine's default applies (the three-way text merge, else a conflict
   copy). `onSyncEvent` shows a notice for every conflict event, and lists

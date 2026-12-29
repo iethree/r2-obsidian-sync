@@ -1,10 +1,17 @@
 import { expect, test } from "bun:test";
+import { managementMac } from "@privatesync/crypto";
 import {
+  bytesToBase64Url,
   type ChunkBatch,
   encodeChunkBatch,
+  MANAGEMENT_PROOF_HEADER,
+  managementProofMessage,
   MAX_BATCH_BYTES,
+  parseManagementProof,
+  routes,
 } from "@privatesync/protocol";
 import { ApiError, isBatchUnsupported, isCommitsPruned } from "./api.ts";
+import { sha256Hex } from "./codec.ts";
 import {
   HttpApiClient,
   type HttpRequest,
@@ -145,37 +152,60 @@ test("rejects malformed responses", async () => {
   });
 });
 
-test("GC sends the admin secret header; listCheckpoints parses the list", async () => {
-  const { api, requests } = client((req) =>
-    req.url.endsWith("/gc")
-      ? {
-          status: 200,
-          body: encode({ deleted: 1, prunedCommits: 2, prunedCheckpoints: 0 }),
-        }
-      : {
-          status: 200,
-          body: encode({ checkpoints: [{ seq: 5, size: 10, createdAt: 1 }] }),
-        },
-  );
-  expect(
-    await api.gc(vaultId, { chunks: [chunk], pruneBefore: 5 }, "s3cret"),
-  ).toEqual({ deleted: 1, kept: 0, prunedCommits: 2, prunedCheckpoints: 0 });
-  expect(requests[0]).toEqual({
-    method: "POST",
-    url: `https://sync.example/v1/vaults/${vaultId}/gc`,
-    headers: {
-      "X-R2OS-Admin-Secret": "s3cret",
-      Authorization: "Bearer tok",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ chunks: [chunk], pruneBefore: 5 }),
-  });
-  expect(await api.listCheckpoints(vaultId)).toEqual([
-    { seq: 5, size: 10, createdAt: 1 },
+test("cleanup requests: status, chunk pages, and gc with a proof", async () => {
+  const status = {
+    head: 3,
+    prunedBefore: 2,
+    cleanedSeq: 2,
+    unfinished: false,
+    ageMs: 5,
+  };
+  const page = { chunks: [], cursor: "next page" };
+  const done = {
+    deleted: 1,
+    kept: 0,
+    prunedCommits: 0,
+    prunedCheckpoints: 0,
+    more: false,
+  };
+  const { api, requests } = client((req) => ({
+    status: 200,
+    body: encode(
+      req.url.endsWith("/gc")
+        ? done
+        : req.url.endsWith("/cleanup")
+          ? status
+          : page,
+    ),
+  }));
+  expect(await api.cleanupStatus(vaultId)).toEqual(status);
+  expect(await api.listChunks(vaultId)).toEqual(page);
+  await api.listChunks(vaultId, "next page");
+  const base = `https://sync.example/v1/vaults/${vaultId}`;
+  expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+    `GET ${base}/cleanup`,
+    `GET ${base}/chunks`,
+    `GET ${base}/chunks?cursor=next+page`,
   ]);
-  expect(requests[1]?.url).toBe(
-    `https://sync.example/v1/vaults/${vaultId}/checkpoints`,
+
+  const key = new Uint8Array(32).fill(3);
+  const request = { step: "delete", seq: 5, chunks: [chunk] } as const;
+  expect(await api.gc(vaultId, { ...request, chunks: [chunk] }, key)).toEqual(
+    done,
   );
+  const sent = requests[3]!;
+  expect(sent.body).toBe(JSON.stringify(request));
+  expect(sent.headers.Authorization).toBe("Bearer tok");
+  const proof = parseManagementProof(sent.headers[MANAGEMENT_PROOF_HEADER]!)!;
+  expect(Math.abs(Date.now() - proof.timestamp)).toBeLessThan(60_000);
+  const message = managementProofMessage({
+    method: "POST",
+    path: routes.gc(vaultId),
+    bodySha256: sha256Hex(new TextEncoder().encode(String(sent.body))),
+    timestamp: proof.timestamp,
+    nonce: proof.nonce,
+  });
+  expect(proof.mac).toBe(bytesToBase64Url(managementMac(key, message)));
 });
 
 test("a 410 commits_pruned is recognisable", async () => {

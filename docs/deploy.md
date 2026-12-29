@@ -42,9 +42,9 @@ bucket public access or a public domain. The Worker is the only client.
 ## 2. Choose the admin secret
 
 `ADMIN_SECRET` lets the first device enrol (see
-[install.md](install.md#first-device)). It also authorises garbage collection.
+[install.md](install.md#first-device)). It is used for nothing else.
 Anyone who has it can enrol a device. That device can read the ciphertext and
-add commits, but it cannot decrypt anything without your passphrase.
+add commits, but without your passphrase it cannot decrypt or delete anything.
 
 Generate a long random value and save it in your password manager:
 
@@ -194,32 +194,74 @@ plugin notices.
 
 ## Storage growth and cleanup
 
-By default the plugin keeps every version of every file, so the bucket only
-grows. To limit history, open the plugin's settings, find **History and
-cleanup**, and set **Keep history** to a number of days (**Days of history**).
-Then run **Clean up now**, or the **Clean up old versions** command.
+The bucket holds the latest version of each file and nothing older, apart from
+what has been replaced since the last cleanup. The plugin cleans up by itself,
+in the background after a sync. There is nothing to configure or run, and it does not
+use `ADMIN_SECRET`.
 
-- Cleanup first shows a dry run: what it would prune and how many chunks it
-  would delete. It then asks for the admin secret. The secret is used only for
-  that run and is never stored. The Worker's `POST /v1/vaults/:v/gc` route
-  requires it as well as a device token.
-- It keeps every version from the last N days, plus each file as it was at the
-  cutoff. Older history is folded into a checkpoint at the cutoff. The server can
-  only prune the start of the log, so finer thinning (such as one version a day)
-  isn't available.
-- Other devices can keep syncing during cleanup. Each push lists the chunks
-  its commit uses (the Worker already sees chunk IDs as R2 keys, so this
-  reveals nothing new). The vault's Durable Object keeps a registry of stored
-  chunks. It refuses a commit that lists a chunk cleanup is deleting or has
-  deleted, and the device then uploads that chunk again. Cleanup also keeps
-  chunks that a commit made after it read the log uses.
-- The registry is filled as chunks are uploaded. Chunks stored before it
-  existed are checked in R2 once, the first time a device asks about them, and
-  then recorded. It does not notice objects deleted from R2 another way (in the
-  dashboard, or by a lifecycle rule). Don't delete chunk objects by hand: use
-  cleanup.
-- Cleanup and the missing-chunk check send chunk IDs in batches of at most 1000.
-  The Worker makes at most one R2 call per ID, and only for chunks the registry
-  doesn't know yet. At most 990 per request, so with its few Durable Object
-  calls it stays within the Workers limit of 1000 subrequests per request.
-  Commits are checked against the registry with no R2 calls.
+**When it runs.** The Worker counts the changes since the last cleanup, so this
+holds for the whole vault, however many devices it has:
+
+| Since the last cleanup             | Next cleanup                                   |
+| ---------------------------------- | ---------------------------------------------- |
+| 200 changes or more                | After at least 1 hour                          |
+| 1 to 199 changes                   | After 24 hours                                 |
+| None                               | After 7 days, to remove leftovers              |
+| It stopped partway, or hit a limit | After 6 hours, by any device, where it stopped |
+
+A device looks at this 10 to 120 seconds after its first sync, then every 22 to
+38 minutes. The times are random, so that your devices don't all start at once.
+So a small vault that is edited all day is cleaned up a few times a day, and one
+that is hardly used within about a day of a change, once a device is open. A
+device that has not finished syncing leaves cleanup to a later time.
+
+**What it does.** Each step is checked before anything is deleted:
+
+1. The plugin works out the current files from the server's log and compares
+   them with its own records.
+2. It uploads them as an encrypted checkpoint, reads that back, decrypts it and
+   compares it.
+3. It checks that the server stores every chunk the checkpoint lists.
+4. The Worker deletes the commits before the checkpoint, and the older
+   checkpoints.
+5. The Worker deletes the chunks that neither the checkpoint nor a later commit
+   uses. This includes chunks from uploads that were never committed, once they
+   are 3 days old.
+
+If a check fails, nothing is deleted and the plugin says so (see
+[install.md](install.md#deleted-and-overwritten-files)). If it is interrupted,
+the next cleanup carries on. Other devices can keep syncing meanwhile.
+
+**The first cleanup** of a vault that still has its history removes all of it.
+One cleanup deletes at most 5,000 commits and 3,000 chunks, and an unfinished
+one goes on after 6 hours, so a large history takes several days. These limits
+keep it well within the 100,000 rows that the
+[Free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+lets Durable Objects write per day; past that, syncing stops until midnight UTC.
+
+**Update the Worker first, then the plugin on every device.**
+
+- A new plugin with an old Worker syncs, but does not clean up. Restart Obsidian
+  after you update the Worker, so that the plugin notices.
+- An old plugin keeps syncing with the new Worker. Its "Clean up old versions"
+  command no longer works: the Worker refuses it, also with the right admin
+  secret, and asks you to update the plugin. If the old plugin is downloading a
+  version just as it is replaced, that sync fails, and the next one works.
+- Plugins that don't list the chunks of their commits can no longer push once
+  a cleanup has deleted chunks. They get `chunk_list_required` until they are
+  updated.
+
+Things to know if you look at the bucket or the API:
+
+- `POST /v1/vaults/:v/gc` needs a management proof, made with a key derived from
+  your master key, as well as a device token. A stolen device token can't delete
+  anything. See the [threat model](technical-plan.md#2-threat-model).
+- The vault's Durable Object keeps a registry of stored chunks. It refuses a
+  commit that lists a chunk that is being deleted or is gone, and the device then
+  uploads that chunk again.
+- The registry does not notice objects deleted from R2 another way (in the
+  dashboard, or by a lifecycle rule), and there is no older version to fall back
+  on. Don't delete objects by hand, and don't set lifecycle rules on the bucket.
+- Each Worker request handles at most 1,000 commits or 500 chunks, which keeps it
+  within the Free plan's
+  [limits per request](https://developers.cloudflare.com/workers/platform/limits/).

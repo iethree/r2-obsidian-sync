@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import {
   DEFAULT_SETTINGS,
+  hasRemovedSettings,
   isConfigured,
   isEnrolled,
   loadSettings,
-  retentionPolicy,
 } from "./settings.ts";
 
 test("defaults: config sync and padding off, 2 s / 30 s debounce", () => {
@@ -94,22 +94,22 @@ test("isEnrolled and isConfigured", () => {
   expect(isConfigured({ ...enrolled, vaultId: "v" })).toBe(true);
 });
 
-test("retention: every version by default; checkpoints every 500 commits", () => {
-  const s = loadSettings(null);
-  expect(retentionPolicy(s)).toEqual({ mode: "all" });
-  expect(s.checkpointInterval).toBe(500);
-  expect(
-    retentionPolicy(loadSettings({ retentionMode: "days", retentionDays: 7 })),
-  ).toEqual({ mode: "days", days: 7 });
-});
-
-test("retention: unknown modes fall back, numbers are clamped", () => {
-  const s = loadSettings({
-    retentionMode: "some",
-    retentionDays: 0,
-    checkpointInterval: 1e9,
+test("the retention settings of earlier versions are removed", () => {
+  const old = {
+    serverUrl: "https://sync.example.com",
+    checkpointInterval: 100,
+    retentionMode: "days",
+    retentionDays: 7,
+  };
+  expect(hasRemovedSettings(old)).toBe(true);
+  const s = loadSettings(old);
+  expect(s).toEqual({
+    ...loadSettings(null),
+    serverUrl: "https://sync.example.com",
   });
-  expect(s.retentionMode).toBe("all");
-  expect(s.retentionDays).toBe(1);
-  expect(s.checkpointInterval).toBe(100_000);
+  // What is saved then has none of them, so it is saved only once.
+  expect(hasRemovedSettings(JSON.parse(JSON.stringify(s)))).toBe(false);
+  for (const nothing of [null, undefined, {}, "x"]) {
+    expect(hasRemovedSettings(nothing)).toBe(false);
+  }
 });
