@@ -12,7 +12,7 @@ and a fake server.
 | `engine.ts`       | `SyncEngine`: change notifications, push, pull, apply, scan                          |
 | `pull-plan.ts`    | `PullPlanner`: pending commits folded into the net change per file                   |
 | `types.ts`        | `VaultAdapter`, `IndexStore`, `Clock` and the index records                          |
-| `api.ts`          | `ApiClient`: the vault routes of §5.1                                                |
+| `api.ts`          | `ApiClient` and `CleanupApiClient`: the vault routes of §5.1                         |
 | `http-api.ts`     | `HttpApiClient`, over an injectable transport (`requestUrl` in the plugin, or fetch) |
 | `index-store.ts`  | `IndexedDbIndexStore` (the plugin) and `MemoryIndexStore` (tests)                    |
 | `queue.ts`        | `ChangeQueue`: the debounce (2 s quiet, 30 s max wait)                               |
@@ -27,6 +27,9 @@ and a fake server.
 | `cleanup.ts`      | `runCleanup`: removes old versions from the server; when that is due                 |
 | `auto-cleanup.ts` | `AutoCleanup`: runs it in the background                                             |
 | `management.ts`   | `managementProof`: what authorises a deletion                                        |
+| `progress.ts`     | `ProgressMeter`: counts files, chunks and bytes for the status bar and notices       |
+| `errors.ts`       | The errors the engine throws                                                         |
+| `util.ts`         | Small helpers, such as the limits on parallel work                                   |
 | `testing/`        | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
 
 ## Wiring it up
@@ -38,7 +41,7 @@ const engine = await SyncEngine.open({
   keys: deriveVaultSubkeys(vk),
   vault: adapter,
   api: new HttpApiClient({ baseUrl, deviceToken, transport }),
-  index: await IndexedDbIndexStore.open(vaultId),
+  index: await IndexedDbIndexStore.open(`${vaultId}.${deviceId}`),
   isExcluded,
 });
 // vault events → engine.notifyChange(path) / engine.notifyRename(from, to)
@@ -60,12 +63,12 @@ a put follows if the content changed too. Rename chains are joined first.
 **Push.** Read, hash, split into 4 MiB chunks, compute chunk IDs, ask the server
 which are missing, encrypt and upload those with 3 in flight, then send one
 encrypted commit built on `lastSeq`, with the IDs of every chunk it references
-in plaintext (`commitChunks`; the server sees them as R2 keys anyway). A batch over 32 MiB or 500 files becomes
-several commits. On a 409 the engine pulls (applying the other commits, with
+in plaintext (`commitChunks`; the server sees them as R2 keys anyway). A batch
+over 32 MiB or 500 files becomes several commits. On a 409 the engine pulls (applying the other commits, with
 the conflict rules below), plans the changes again from the same paths, and
-retries, up to 5 times. On a 409 `missing_chunks` (a cleanup deleted a chunk the push
-reused after the missing check) it uploads those chunks too and retries,
-within the same 5 attempts. A failed automatic push goes back on the queue and is
+retries, up to 5 attempts in all. On a 409 `missing_chunks` (a cleanup deleted a
+chunk the push reused after the missing check) it uploads those chunks too and
+retries, within the same 5 attempts. A failed automatic push goes back on the queue and is
 retried after 30 s.
 
 **Pull.** A pull plans first, then applies. Planning (`PullPlanner`) starts
@@ -213,9 +216,9 @@ commits, or serve a checkpoint as another seq.
 
 Plan §4.3. The rules apply when a remote change meets a file with a local
 change not yet pushed. A local change is a current hash that differs from
-`syncedSha256`, so this also covers the plan's `prevSha256` test: the engine
+`syncedSha256`. The `prevSha256` in a commit is not needed for this: the engine
 folds every commit in order, so the first pending `prevSha256` always equals
-the local `syncedSha256`, and the question is whether the local file moved on.
+the local `syncedSha256`.
 
 A local change meets the net remote change, not each commit. Several remote
 edits give one merge or one conflict copy, of the final version, named after

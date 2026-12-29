@@ -64,8 +64,9 @@ const PENDING_KEY = "pending";
 const DB_VERSION = 2;
 
 /**
- * Keeps the index in IndexedDB, one database per vault: `r2os-sync-<vaultId>`
- * with a `files` store keyed by path, a `meta` store holding the sync state
+ * Keeps the index in IndexedDB, one database per `vaultId`: the plugin passes
+ * `<vaultId>.<deviceId>`, so its database is `r2os-sync-<vaultId>.<deviceId>`.
+ * It has a `files` store keyed by path, a `meta` store holding the sync state
  * and the pending-change queue, and a `bases` store with the merge bases,
  * keyed by the SHA-256 of their content. The bases are note text, so they are
  * removed when the user leaves the vault (`remove`, `clearBases`). Nothing

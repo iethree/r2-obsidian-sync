@@ -15,8 +15,8 @@ Cloudflare account.
 - Handles several vaults under one account, each with its own key.
 - Keeps only the latest version of each file. There is no version history: old
   versions are removed from the server automatically, and a deleted or
-  overwritten file **can't be recovered from it**. Obsidian's
-  own trash and its File recovery core plugin are the only fallback. See
+  overwritten file **can't be recovered from it**. Obsidian's own trash and its
+  File recovery core plugin are the only fallback. See
   [Deleted and overwritten files](docs/install.md#deleted-and-overwritten-files).
 - Merges edits to the same text file from two devices. If it can't merge them,
   it keeps both versions.
@@ -28,6 +28,9 @@ Files are encrypted with XChaCha20-Poly1305. The master key is wrapped with your
 passphrase (through Argon2id), with a recovery key, and with each device's
 X-Wing key. X-Wing combines ML-KEM-768 and X25519, and is where the
 post-quantum part comes in.
+
+On each device, the plugin keeps an unencrypted, compressed copy of the text of
+your synced notes in its local database, so that it can merge edits.
 
 The server can still see object counts, approximate sizes, edit times and which
 device made each change. It can also delete or withhold data. The

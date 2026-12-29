@@ -51,9 +51,9 @@ export type ErrorResponse = z.infer<typeof ErrorResponse>;
  * `MANAGEMENT_PROOF_MAX_SKEW_MS` away from its clock, and accepts each nonce
  * once.
  *
- * Errors: 401 `management_proof_required` (no header: an old client),
- * `invalid_management_proof`, `management_proof_expired` (clock skew) or
- * `management_proof_replayed`; 403 `management_not_set_up` if the account
+ * Errors, all 403: `management_proof_required` (no header: an old client),
+ * `invalid_management_proof`, `management_proof_expired` (clock skew),
+ * `management_proof_replayed`, or `management_not_set_up` if the account
  * has no management key yet (see {@link PutKeyringRequest}).
  */
 export interface ManagementProofFields {

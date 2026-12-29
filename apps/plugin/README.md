@@ -43,7 +43,7 @@ runtime only connect those modules to Obsidian.
 | `progress-notice.ts`  | Notices for long syncs: live on mobile, a summary everywhere                    |
 | `settings.ts`         | `data.json`: defaults and validation                                            |
 | `settings-tab.ts`     | The settings tab, built from sections                                           |
-| `ui/`                 | Setup, unlock, conflicts, cleanup, pairing, rotation, benchmark modals          |
+| `ui/`                 | The Devices section; setup, unlock, pairing, rotation and other dialogs         |
 | `testing/`            | `FakeAccountServer`: the account routes in memory, for the tests                |
 
 ## Behaviour
@@ -142,6 +142,10 @@ runtime only connect those modules to Obsidian.
   `fileManager.renameFile`. The device that made the rename already updated
   the links, and those edits arrive as commits of their own. Deletes go
   through `fileManager.trashFile`, so they follow the user's trash setting.
+- **Local data** (plan §4.2): the index and the merge bases, which are
+  unencrypted note text, are in an IndexedDB database per vault and device.
+  Disconnecting deletes it. Changing to another vault removes the old one's
+  bases.
 - **Cleanup** (`src/sync/auto-cleanup.ts`): removes old versions from the server
   in the background. `SyncSession` pokes it after each sync that worked, unless
   the app is in the background. It has no settings and no command; the ones

@@ -43,7 +43,7 @@ through a device wrap (which the server could forge) is the one it had.
 **Management key:** `HKDF(MK, "r2os/v1/management")`. The Worker stores it
 and checks `managementMac(key, message)`, HMAC-SHA256 over the request text
 that `managementProofMessage` in the protocol builds, before keyring writes,
-rotation and device writes. It changes when MK is rotated.
+rotation, device writes and cleanup (`gc`). It changes when MK is rotated.
 
 **Pairing** (`src/pairing.ts`): the code is the server's 10 Crockford base32
 characters plus 10 secret ones, shown as `XXXXX-XXXXX-XXXXX-XXXXX` and read

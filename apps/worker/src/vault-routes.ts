@@ -60,8 +60,8 @@ const R2_CONCURRENCY = 32;
 /**
  * Most R2 heads one request makes for chunk IDs the registry has never seen.
  * With the few Durable Object calls a route makes, this stays under the
- * Workers limit of 1000 subrequests per request. IDs past it count as
- * missing, so the client uploads them; the write-once PUT keeps what exists.
+ * Free plan's limit of 1000 subrequests to Cloudflare services per request.
+ * IDs past it count as missing, so the client uploads them; the write-once PUT keeps what exists.
  */
 export const MAX_R2_HEADS = 990;
 

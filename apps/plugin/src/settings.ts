@@ -45,7 +45,7 @@ export interface PluginSettings {
   debounceMaxWaitMs: number;
   /** Glob patterns of paths not to sync, one per entry. */
   excludePatterns: string[];
-  /** Sync the config folder (`.obsidian/`). Off by default (plan §9.2). */
+  /** Sync the config folder (`.obsidian/`). Off by default (plan §6.4). */
   syncConfig: boolean;
   /** Pad chunks to Padmé lengths (plan §3.5). */
   padding: boolean;

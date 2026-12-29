@@ -1,7 +1,7 @@
 // Downloads a file version's chunks straight into one buffer (plan §6.6).
 // Decrypted chunks are copied into place as they arrive, so peak memory is
-// the file plus one chunk per download slot, not every chunk plus a joined
-// copy of them (twice the file).
+// the file plus the encrypted chunks in flight (CHUNKS_PER_FILE), not every
+// chunk plus a joined copy of them (twice the file).
 
 import {
   CHUNK_SIZE,

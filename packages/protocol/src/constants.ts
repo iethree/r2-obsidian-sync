@@ -32,9 +32,9 @@ export const MAX_IDS_PER_REQUEST = 1000;
 
 /**
  * Most chunk IDs in one `chunks/batch` request. The Workers Free plan allows
- * 50 subrequests per request. The route makes one R2 read per ID and two
- * Durable Object calls (the token and the vault), so 48 fits even if all of
- * them count.
+ * 50 subrequests per request, and 1,000 to Cloudflare's own services. The
+ * route makes one R2 read per ID and two Durable Object calls (the token and
+ * the vault), so 48 stays within even the lower limit.
  */
 export const MAX_BATCH_IDS = 48;
 

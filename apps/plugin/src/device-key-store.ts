@@ -1,4 +1,4 @@
-// Remembering an unlock between launches (plan §3.2, §9 question 4).
+// Remembering an unlock between launches (plan §3.2).
 //
 // The device keeps only its X-Wing seed, in Obsidian's secret storage. The
 // server holds a device wrap of MK to the matching public key

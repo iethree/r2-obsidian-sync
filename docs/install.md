@@ -73,8 +73,10 @@ To publish by hand instead, build and create the release yourself:
 ```bash
 cd apps/plugin
 bun run build
-gh release create 0.1.0 main.js manifest.json styles.css --title 0.1.0
+gh release create <version> main.js manifest.json styles.css --title <version>
 ```
+
+Use the version in `manifest.json` as `<version>`.
 
 Then, in each vault:
 
@@ -172,16 +174,6 @@ Pairing, revoking, rotating and storing keys need the master key, not only the
 device's token. So they work only while sync is unlocked, and someone who
 copies a device's `data.json` (which holds its token) cannot use them.
 
-**After updating from an earlier version:** deploy the new Worker first (see
-[deploy.md](deploy.md)), then update the plugin. Older plugins can still
-sync with the new Worker, but it refuses their pairing, revoking, rotation
-and key changes with a message asking you to update. The first time you
-unlock an updated plugin, it lists the devices that can unlock without the
-passphrase and asks you to confirm them. Turn off any you do not recognise:
-they are revoked, and you are then asked to rotate the master key. If you
-choose "Not now", pairing, revoking and rotating stay off until you confirm
-your devices in Settings > PrivateSync > Devices.
-
 ### Revoke a device
 
 In Settings > PrivateSync > Devices, click **Revoke** next to the lost
@@ -233,6 +225,62 @@ without asking. On older versions it asks on every launch.
 The "Lock" command, or Lock in the settings tab, forgets the keys until you
 unlock again. Keys are never written to `data.json`.
 
+### Disconnect a device
+
+**Disconnect** in the settings tab stops syncing and forgets the server and this
+device's token. Your files stay as they are. It also deletes the plugin's local
+database, which holds an unencrypted, compressed copy of the text of your synced
+notes (the plugin uses it to merge edits). The database is in Obsidian's app
+data, not in the vault folder, and uninstalling the plugin does not delete it. So
+disconnect before you uninstall.
+
+Disconnecting does not remove the device from the server. To do that, revoke it
+from another device.
+
+## 6. Update
+
+Always update the Worker first (see [deploy.md](deploy.md)), then the plugin on
+every device. BRAT updates the plugin when Obsidian starts or when you run its
+update command. By hand, copy the three files again (see
+[Manually](#manually)). Restart Obsidian afterwards.
+
+### Update from 0.1.0
+
+Version 0.1.0 kept old versions of your files on the server. Later versions keep
+only the latest one. **The first cleanup permanently deletes all older versions
+and all deleted files from the server.** It can start within about two minutes of
+the first sync on an updated device, and it does not ask first. So follow this
+order:
+
+1. **Save what you want to keep.** While you still have 0.1.0, restore any old
+   version you need: open the file's menu, choose "Show sync history", then
+   "Restore this version". For deleted files, run the command "Restore a deleted
+   file". Then make a copy of the vault folder.
+2. **Deploy the Worker.** Don't raise the plugin's version yet: BRAT could then
+   update a device before the others have synced. The old plugin keeps syncing
+   with the new Worker.
+3. **Sync every device with the old plugin.** Open Obsidian on each one, run
+   "Sync now", and wait until it is done: a desktop shows "Sync: synced"; for a
+   phone, check that its latest edits are on another device. This way no device
+   still has edits that start from a version the cleanup deletes. A device you
+   miss loses nothing, but edits it made offline may become conflict copies
+   instead of being merged.
+4. **Update the plugin on every device**, and restart Obsidian on each. With BRAT,
+   first publish a release with a higher version (see [With BRAT](#with-brat)).
+
+**You can't go back to 0.1.0 afterwards.** The updated plugin upgrades its local
+database on the device, and an older plugin can't open it.
+
+### Update from a build before 0.1.0
+
+The steps above apply here too. In addition, the new Worker refuses pairing,
+revoking, rotation and key changes from these builds, with a message asking you
+to update. The first time you unlock an updated plugin, it lists the devices that
+can unlock without the passphrase and asks you to confirm them. Turn off any you
+do not recognise: they are revoked, and you are then asked to rotate the master
+key. If you choose "Not now", pairing, revoking and rotating stay off until you
+confirm your devices in Settings > PrivateSync > Devices.
+
 ## Deleted and overwritten files
 
 **A deleted or overwritten file can't be recovered from the server.** The server
@@ -246,8 +294,8 @@ and keeps its own changes that were not synced yet.
 Before it deletes anything, the plugin checks that the server has a complete and
 readable copy of the latest version of every file. If something is wrong, it
 deletes nothing and shows a notice that starts with "Old versions were not
-cleaned up". Syncing goes on, and the plugin tries again a day later. What the
-notice can say:
+cleaned up". Syncing goes on, and the plugin tries again a day later, or soon
+after you restart Obsidian or unlock. What the notice can say:
 
 - **The server has lost part of the content of a file.** The copy on your
   device is not affected. Edit the note, even by one character, so that its
@@ -257,9 +305,14 @@ notice can say:
 - **The list of files stored on the server is not the one this device made.**
   Someone may be using the access of one of your devices. Check Settings >
   Devices and revoke any device you don't know or no longer have.
-- **The server's log is damaged, changes are missing from it, or it disagrees
-  with this device.** Don't delete your local files: they may be the only good
-  copy. Back up the vault folder first.
+- **The server's log is damaged, changes are missing from it, it disagrees with
+  this device, or the server reports fewer changes than this device has seen.**
+  Don't delete your local files: they may be the only good copy. Back up the
+  vault folder first.
+
+A notice that starts with "Old versions could not be cleaned up on the server"
+means that this device's clock is wrong by more than 5 minutes. Set the date and
+time. The plugin then tries again by itself.
 
 A deletion or an overwrite also syncs to your other devices. The only fallback
 is what Obsidian itself keeps on each device:

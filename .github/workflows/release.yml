@@ -56,7 +56,7 @@ jobs:
         run: bun run deploy
 
   # After the Worker, so a new plugin never reaches devices before the Worker
-  # it needs (docs/install.md, "After updating from an earlier version").
+  # it needs (docs/install.md, "Update").
   release-plugin:
     needs: deploy-worker
     runs-on: ubuntu-latest

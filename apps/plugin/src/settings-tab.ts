@@ -13,7 +13,7 @@ export interface SettingsSection {
   /** Shown as the section heading. */
   title: string;
   /**
-   * Position: the built-in sections use 0 to 40, so for example devices can
+   * Position: the built-in sections use 0 to 30, so for example devices can
    * use 60.
    */
   order: number;
@@ -87,7 +87,7 @@ function connectionSection(plugin: PrivateSyncPlugin): SettingsSection {
       new Setting(el)
         .setName("Disconnect")
         .setDesc(
-          "Stop syncing and forget the server and device on this vault. Your files stay as they are.",
+          "Stop syncing, forget the server and device on this vault, and delete the plugin's local database, including its copy of note text. Your files stay as they are.",
         )
         .addButton((b) =>
           b

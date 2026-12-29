@@ -368,8 +368,8 @@ export default class PrivateSyncPlugin extends Plugin {
 
   private onSyncEvent(event: SyncEvent): void {
     if (event.type === "conflict") {
-      // The engine's conflict policy, and the three-way merge resolver when
-      // it lands, decide what happens; this only tells the user.
+      // The engine's conflict resolver decides what happens; this only tells
+      // the user.
       if (event.kind === "both-modified") {
         this.conflicts.push({
           path: event.path,

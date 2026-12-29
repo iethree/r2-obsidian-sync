@@ -6,8 +6,9 @@ background, the memory a phone allows, and how fast Argon2id runs there.
 This checklist covers those. Run it on at least one iPhone and one Android
 phone, ideally a mid-range one (not a current flagship).
 
-Setup takes about 30 minutes per phone, and the rest about an hour. You also
-need a desktop with the plugin set up, called **Desktop** below.
+Setup takes about 30 minutes per phone, and the rest about an hour and a half.
+Section 8 needs a few minutes on each of the next two days. You also need a desktop with the
+plugin set up, called **Desktop** below.
 
 Write the results in the [table at the end](#results) and post them on the
 kanban board, along with anything that failed.
@@ -19,8 +20,9 @@ kanban board, along with anything that failed.
 - Set up Desktop with a test vault holding at least 500 notes and 200 MB in
   total, including a few attachments of 50–150 MB (videos or PDFs). Do not use
   your real vault.
-- Keep two files ready to add on the phone: one of about 100 MB, and one over
-  300 MB if the phone has room.
+- Keep three different files ready to add on the phone: two of about 100 MB, and
+  one over 300 MB if the phone has room. A copy of a file won't do: the server
+  already has its content, so nothing is uploaded.
 
 ## 1. Install
 
@@ -66,7 +68,9 @@ background.
 ## 4. First sync and progress
 
 Obsidian on phones has no status bar, so the plugin shows progress in a
-notice.
+notice. The phone downloads up to 8 requests at a time, and small notes share
+requests, so the count of files can jump by dozens. Time this sync, from Connect
+to "Sync finished.".
 
 - [ ] Within a few seconds, a notice appears that starts "Syncing…" and counts
       "Downloaded N files (… MiB)". It updates as the sync goes on.
@@ -74,6 +78,20 @@ notice.
       totals. The file count matches Desktop's vault.
 - [ ] Open three notes and two attachments. Each matches Desktop.
 - [ ] The app did not reload or crash during the sync.
+
+Then check that a first sync can be interrupted. Install the plugin in another
+empty vault on the phone, and pair and connect it to the same test vault. If the
+sync finishes before you have done all of these, start again with a new vault:
+
+- [ ] While the notice counts files, switch to another app for a minute, then
+      return. The sync goes on and finishes.
+- [ ] While it counts files, force-quit Obsidian and reopen it. The sync goes on
+      from about where it was, not from the start.
+- [ ] While it counts files, run "Lock". The sync stops, and no more files appear
+      in the vault. Run "Unlock" with the passphrase. The sync goes on and
+      finishes.
+- [ ] In the end, the vault has the same number of files as Desktop's, with no
+      conflict copies.
 
 ## 5. Everyday sync
 
@@ -84,13 +102,20 @@ notice.
       shows the same.
 - [ ] Delete a note on the phone. It is gone on Desktop.
 - [ ] Edit the same note on both sides while the phone is in airplane mode,
-      then turn the network back on. Both edits survive: merged, or as a
-      conflict copy with a notice.
+      then turn the network back on. Edits to lines far apart are merged, with a
+      notice "Merged changes to … from another device.". Edits to the same line
+      give a conflict copy, with a notice.
+- [ ] Put the phone in airplane mode. On Desktop, edit one note five times,
+      waiting for "Sync: synced" each time, and rename another note. Add a large
+      attachment, wait until it is synced, and delete it again. Turn the network back on. The phone shows
+      the last version and the new name, and it does not download the attachment.
 
 ## 6. Large files
 
-These check that the plugin holds a large file plus one 4 MiB chunk per
-upload slot in memory, and not much more.
+These check that the plugin does not hold much more than the file in memory. An
+upload takes the file plus one 4 MiB chunk for each of 3 upload slots. Files being
+downloaded share 32 MiB. A larger file is downloaded alone, and takes the file
+plus at most three 4 MiB chunks.
 
 - [ ] Add the 100 MB file to the vault on the phone (Files app on iOS, a file
       manager on Android, or Obsidian's attachment button).
@@ -101,6 +126,8 @@ upload slot in memory, and not much more.
       If it does, record the file size and the phone's RAM.
 - [ ] On Desktop, add a 150 MB file. The phone downloads it, and the app does
       not reload or crash.
+- [ ] On Desktop, add ten different files of 10 to 20 MB at once. The phone
+      downloads them all, and the app does not reload or crash.
 - [ ] Desktop only: during a large upload, the status bar shows
       "Sync: ↑ N/M · … MiB".
 
@@ -118,15 +145,56 @@ pushes anything left over. It also does this when the network comes back.
 - [ ] Put the phone in airplane mode and edit two notes. Turn airplane mode
       off, without touching Obsidian. Both edits reach Desktop within about 30
       seconds.
-- [ ] Start the 100 MB upload again (add a copy of the file) and switch away
+- [ ] Add the second 100 MB file and switch away
       as soon as the "Syncing…" notice appears. Wait a minute, then return. The
       upload resumes and finishes, and Desktop gets exactly one copy.
-- [ ] Start a large upload and force-quit Obsidian (swipe it away). Reopen it.
+- [ ] Add another large file that was not synced before and force-quit Obsidian (swipe it away). Reopen it.
       The upload finishes, and Desktop gets one copy, with no conflict copies.
 - [ ] Lock the phone for 10 minutes with Obsidian open, then unlock it.
       Editing and syncing still work, with no error notice.
 
-## 8. iOS Lockdown Mode (iPhone only)
+## 8. Cleanup and merging after it
+
+The plugin deletes old versions from the server in the background. A vault is
+due 24 hours after its last cleanup if anything changed, so prepare this on one
+day and check it on the next. To see what the server holds, open the bucket in
+the Cloudflare dashboard (R2) and look in `vaults/<vaultId>/checkpoints/`. A
+cleanup leaves one object there, whose name is a number that goes up with every
+change. The folder is empty before the first cleanup. Write the number down
+before you start.
+
+First, a merge on the phone after Desktop cleaned up:
+
+- [ ] Sync both devices. Put the phone in airplane mode, edit the first line of a
+      long note there, and force-quit Obsidian on the phone. Leave it closed
+      until the last step.
+- [ ] On Desktop, edit the last line of the same note, and let it sync.
+- [ ] The next day, restart Obsidian on Desktop and keep it open for 5 minutes. The
+      checkpoints folder then holds one object, with a higher number.
+- [ ] Turn off airplane mode on the phone and open Obsidian. The note has both
+      edits on both devices, and the phone shows "Merged changes to … from another
+      device.". There is no conflict copy.
+
+Then, a cleanup by the phone:
+
+- [ ] Edit a few notes on the phone, let them sync, and quit Obsidian on Desktop.
+- [ ] At least 24 hours after Desktop's cleanup, open Obsidian on the phone and
+      keep it in the foreground for 5 minutes. The checkpoints folder then holds
+      one object, with a higher number. The phone shows no notice about old
+      versions, and the app did not reload or crash.
+- [ ] Open Obsidian on Desktop. It syncs with no conflict copies and no error.
+
+## 9. Update from 0.1.0
+
+Only for a phone that has 0.1.0 installed and synced. Follow
+[install.md](install.md#update-from-010).
+
+- [ ] After the update, the phone unlocks as before and does not download the
+      whole vault again.
+- [ ] Edit a note on both sides as in [section 5](#5-everyday-sync). The edits are
+      merged.
+
+## 10. iOS Lockdown Mode (iPhone only)
 
 Lockdown Mode blocks WebAssembly in apps' web views, so the plugin falls back
 to the pure JavaScript Argon2id from `@noble/hashes`. It also turns off the
@@ -159,9 +227,12 @@ Copy this table into your report, one column per phone.
 | Encrypt / decrypt 4 MiB chunk (MiB/s)            |        |         |
 | Unlock with passphrase, stopwatch (s)            |        |         |
 | First sync: files, MiB, time (min)               |        |         |
+| Interrupted first sync: goes on, no copies       |        |         |
 | 100 MB upload: time, any crash                   |        |         |
 | 300 MB upload: time, any crash                   |        |         |
 | Edit pushed when switching away: yes / on return |        |         |
+| Merged after a cleanup: yes / conflict copy      |        |         |
+| Cleanup by the phone: done / notice              |        |         |
 | Lockdown Mode: auto (js) ms, unlock (s)          |        | n/a     |
 | Sections that failed                             |        |         |
 

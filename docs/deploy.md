@@ -42,7 +42,7 @@ bucket public access or a public domain. The Worker is the only client.
 ## 2. Choose the admin secret
 
 `ADMIN_SECRET` lets the first device enrol (see
-[install.md](install.md#first-device)). It is used for nothing else.
+[install.md](install.md#3-set-up-the-first-device)). It is used for nothing else.
 Anyone who has it can enrol a device. That device can read the ciphertext and
 add commits, but without your passphrase it cannot decrypt or delete anything.
 
@@ -196,8 +196,8 @@ plugin notices.
 
 The bucket holds the latest version of each file and nothing older, apart from
 what has been replaced since the last cleanup. The plugin cleans up by itself,
-in the background after a sync. There is nothing to configure or run, and it does not
-use `ADMIN_SECRET`.
+in the background after a sync. There is nothing to configure or run, and it does
+not use `ADMIN_SECRET`.
 
 **When it runs.** The Worker counts the changes since the last cleanup, so this
 holds for the whole vault, however many devices it has:
@@ -232,26 +232,41 @@ If a check fails, nothing is deleted and the plugin says so (see
 [install.md](install.md#deleted-and-overwritten-files)). If it is interrupted,
 the next cleanup carries on. Other devices can keep syncing meanwhile.
 
-**The first cleanup** of a vault that still has its history removes all of it.
+**The first cleanup** of a vault that version 0.1.0 synced deletes its whole
+history: every older version and every deleted file, for good. It can start
+within about two minutes of the first sync on an updated device.
 One cleanup deletes at most 5,000 commits and 3,000 chunks, and an unfinished
 one goes on after 6 hours, so a large history takes several days. These limits
 keep it well within the 100,000 rows that the
 [Free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/)
 lets Durable Objects write per day; past that, syncing stops until midnight UTC.
 
-**Update the Worker first, then the plugin on every device.**
+## Update
+
+Update the Worker first, then the plugin on every device. To update from 0.1.0,
+follow the steps in [install.md](install.md#update-from-010): sync every device
+between the two, because the first cleanup deletes old versions for good. An older
+plugin can't open the local database of a device that has been updated, so there
+is no way back.
+
+To update the Worker, get the new code, run `bun install` in the repository root,
+then `bun run deploy` in `apps/worker`. Or push to `main` (see
+[Deploy from GitHub Actions](#deploy-from-github-actions)). While old and new
+versions are mixed:
 
 - A new plugin with an old Worker syncs, but does not clean up. Restart Obsidian
   after you update the Worker, so that the plugin notices.
-- An old plugin keeps syncing with the new Worker. Its "Clean up old versions"
-  command no longer works: the Worker refuses it, also with the right admin
+- Version 0.1.0 keeps syncing with the new Worker. Its "Clean up old versions"
+  command does not work: the Worker refuses it, also with the right admin
   secret, and asks you to update the plugin. If the old plugin is downloading a
   version just as it is replaced, that sync fails, and the next one works.
-- Plugins that don't list the chunks of their commits can no longer push once
-  a cleanup has deleted chunks. They get `chunk_list_required` until they are
-  updated.
+- Builds from before 0.1.0 that don't list the chunks of their commits can't push
+  once a cleanup has deleted chunks. They get `chunk_list_required` until they
+  are updated.
 
-Things to know if you look at the bucket or the API:
+## The bucket and the API
+
+Things to know if you look at them:
 
 - `POST /v1/vaults/:v/gc` needs a management proof, made with a key derived from
   your master key, as well as a device token. A stolen device token can't delete
@@ -262,6 +277,6 @@ Things to know if you look at the bucket or the API:
 - The registry does not notice objects deleted from R2 another way (in the
   dashboard, or by a lifecycle rule), and there is no older version to fall back
   on. Don't delete objects by hand, and don't set lifecycle rules on the bucket.
-- Each Worker request handles at most 1,000 commits or 500 chunks, which keeps it
+- Each cleanup request deletes at most 1,000 commits or 500 chunks, which keeps it
   within the Free plan's
   [limits per request](https://developers.cloudflare.com/workers/platform/limits/).
