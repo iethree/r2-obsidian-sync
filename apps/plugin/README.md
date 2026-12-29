@@ -43,9 +43,8 @@ runtime only connect those modules to Obsidian.
 | `progress-notice.ts`  | Notices for long syncs: live on mobile, a summary everywhere                    |
 | `settings.ts`         | `data.json`: defaults and validation                                            |
 | `settings-tab.ts`     | The settings tab, built from sections                                           |
-| `text-diff.ts`        | Text detection and line diffs for the file history modal                        |
 | `gc-summary.ts`       | The text of the cleanup (GC) dry run and result                                 |
-| `ui/`                 | Setup, unlock, conflicts, history, cleanup, pairing, rotation, benchmark modals |
+| `ui/`                 | Setup, unlock, conflicts, cleanup, pairing, rotation, benchmark modals          |
 | `testing/`            | `FakeAccountServer`: the account routes in memory, for the tests                |
 
 ## Behaviour
@@ -141,16 +140,6 @@ runtime only connect those modules to Obsidian.
   `fileManager.renameFile`. The device that made the rename already updated
   the links, and those edits arrive as commits of their own. Deletes go
   through `fileManager.trashFile`, so they follow the user's trash setting.
-- **Version history** (`ui/history-modal.ts`, over `src/sync/history.ts`):
-  "Show file history" (a command, and "Show sync history" in the file menu)
-  lists every version of the file with its time, device and size. Selecting
-  one shows a preview, or for text a diff against the current file. "Restore
-  this version" writes it back and pushes it as a new version; history is
-  never rewritten. If the file has local edits, they are pushed first so they
-  stay in history; if that fails, the restore stops. "Restore a deleted file"
-  lists files deleted and not recreated, and restores the last version of
-  the chosen one to its old path, or to `name (restored).ext` if that path is
-  taken.
 - **History and cleanup** (`ui/retention-section.ts`, `ui/gc-modal.ts`): the
   checkpoint interval (default 500 commits), the retention policy (every
   version, the default, or every version from the last N days) and the

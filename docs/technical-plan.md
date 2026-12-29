@@ -8,7 +8,7 @@ Based on the **Spec** doc. The spec's requirements and how this plan meets each 
 | End-to-end encryption, post-quantum | All content and file names are encrypted on the device. Keys are wrapped with a hybrid ML-KEM-768 + X25519 KEM (X-Wing) and with a passphrase put through Argon2id. Data is encrypted with 256-bit symmetric keys (XChaCha20-Poly1305) |
 | Obsidian plugin, automatic backup on change with a debounce | Vault events go into a debounced queue, which is encrypted, uploaded and committed in batches |
 | Multiple vaults | Each vault has its own ID, its own key and its own Durable Object. One account holds many vaults |
-| Version history | An append-only, content-addressed commit log, with history and restore for each file |
+| Only the latest version of each file | Devices sync to the latest version, and the plugin offers no way to get an old one back. The server still stores old versions until GC deletes them (§4.4) |
 | Obsidian mobile | Pure TypeScript with no Node APIs, `isDesktopOnly: false`, HTTP through `requestUrl`, and chunks of bounded size |
 
 ---
@@ -21,7 +21,7 @@ Based on the **Spec** doc. The spec's requirements and how this plan meets each 
 │   ├─ Watcher: vault.on(create|modify|delete|rename) → debounce queue│
 │   ├─ Sync engine: local index (IndexedDB), push, pull, merge        │
 │   ├─ Crypto: @privatesync/crypto (pure TS: noble libs + WebCrypto)  │
-│   └─ UI: setup/unlock, status bar, file history modal, settings     │
+│   └─ UI: setup/unlock, status bar, settings                         │
 └───────────────┬─────────────────────────────────────────────────────┘
                 │ HTTPS (requestUrl) + WebSocket (change notifications)
                 │ only ciphertext and opaque IDs cross this line
@@ -38,7 +38,7 @@ Based on the **Spec** doc. The spec's requirements and how this plan meets each 
 **Why a Worker, not direct S3 access from the plugin.**
 - R2 credentials with write access would otherwise sit on every device, including phones.
 - A Durable Object gives a single writer for each vault. Commits get a strict order with compare-and-append, which conflict detection needs.
-- The server can enforce append-only writes. A stolen device token can then read ciphertext and add data, but cannot destroy history. Deletion needs the admin secret (see §5).
+- The server can enforce append-only writes. A stolen device token can then read ciphertext and add data, but cannot destroy what is stored. Deletion needs the admin secret (see §5).
 - WebSocket hibernation pushes "new head" notifications to open devices cheaply.
 
 Cost: one small Worker deployment. That fits easily within a personal Workers plan.
@@ -128,7 +128,7 @@ A decrypted commit:
 
 ### 4.3 Conflicts
 A remote change conflicts when its `prevSha256` differs from the local `syncedSha256` **and** the file also has a local change not yet pushed.
-- **Text files** (`.md`, `.canvas`, `.txt`, `.json`): try a three-way merge with `node-diff3` (pure JS). The base version comes from history, since every version is stored. A clean merge is committed as normal.
+- **Text files** (`.md`, `.canvas`, `.txt`, `.json`): try a three-way merge with `node-diff3` (pure JS). The base version is downloaded from the server, which stores old versions until GC deletes them. A clean merge is committed as normal.
 - **Anything else, or a failed merge:** keep the local version and write the remote one as `name (conflict <device> <yyyy-mm-dd hh.mm>).ext`. Show a notice.
 - **Delete against a modify:** the modify wins and the file is restored.
 
@@ -196,8 +196,8 @@ Changes are applied through the vault API (`vault.modifyBinary`, `vault.createBi
 
 ### 6.5 UI
 - **Status bar:** synced, syncing, offline, locked or conflict.
-- **Commands:** sync now, lock, show file history, restore a deleted file.
-- **File history modal:** a list of versions (time and device), a preview or diff against the current version, and restore. Restoring writes a new version; history is never rewritten.
+- **Commands:** sync now, lock.
+- **No version history:** a deleted or overwritten file cannot be recovered from the server. Obsidian's own trash and File recovery are the only fallback.
 - **Settings:** debounce, excluded paths, config sync, padding, retention and GC, devices (pair or revoke).
 
 ### 6.6 Mobile rules
@@ -232,14 +232,13 @@ The sync engine has no dependency on Obsidian. It talks to a `VaultAdapter` inte
 | 6 | Sync engine core with no Obsidian dependency: local index, chunk/encrypt/upload, commits, pull and apply, tested against a fake server | 2, 3 | L |
 | 7 | Conflict handling: three-way merge for text, conflict copies, delete against modify | 6 | M |
 | 8 | Obsidian plugin shell: setup and unlock, watcher with debounce, status bar, settings, mobile-safe build | 6 | M |
-| 9 | Version history UI and restore (file history modal, restoring deleted files) | 8 | M |
 | 10 | Device pairing (X-Wing wrap with a pairing code), revocation and MK rotation | 4, 8 | M |
 | 11 | Checkpoints, retention and client-driven GC | 5, 6 | M |
 | 12 | End-to-end tests with two devices against the Worker | 5, 7 | M |
 | 13 | Mobile hardening on real iOS and Android devices; Argon2 parameter tuning | 8 | S |
 | 14 | Deploy docs: creating the R2 bucket, `wrangler deploy`, secrets, installing the plugin (BRAT/manual) | 5, 8 | XS |
 
-Cards 2 and 3 can run in parallel after card 1. So can 4/5 and 6, and later 9, 10 and 11.
+Cards 2 and 3 can run in parallel after card 1. So can 4/5 and 6, and later 10 and 11. Card 9 (version history) was dropped.
 
 ## 9. Open questions (the defaults are in use until the user decides otherwise)
 

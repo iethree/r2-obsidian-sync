@@ -6,6 +6,6 @@ This must work seamlessly with an obsidian plugin, automatically backing everyth
 
 It should support multiple vaults.
 
-It should support version history.
+It should keep only the latest version of each file. It does not need version history.
 
 It should support the obsidian mobile app.

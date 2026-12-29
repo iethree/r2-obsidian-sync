@@ -126,19 +126,7 @@ pushes anything left over. It also does this when the network comes back.
 - [ ] Lock the phone for 10 minutes with Obsidian open, then unlock it.
       Editing and syncing still work, with no error notice.
 
-## 8. Version history (card #9)
-
-- [ ] Edit a note three times on the phone, waiting a few seconds between
-      edits. Run "Show file history". The list shows the versions with their
-      times and devices.
-- [ ] Select an older version. The preview and diff are readable on the phone
-      screen.
-- [ ] Restore it. The note changes, and the restore reaches Desktop as a new
-      version.
-- [ ] Delete a note, then run "Restore a deleted file". The note is listed.
-      Restore it, and it comes back on both devices.
-
-## 9. iOS Lockdown Mode (iPhone only)
+## 8. iOS Lockdown Mode (iPhone only)
 
 Lockdown Mode blocks WebAssembly in apps' web views, so the plugin falls back
 to the pure JavaScript Argon2id from `@noble/hashes`. It also turns off the

@@ -68,17 +68,12 @@ import type { SyncEvent } from "./sync/engine.ts";
 import { SyncEngine } from "./sync/engine.ts";
 import type { GcOptions } from "./sync/gc.ts";
 import { HttpApiClient } from "./sync/http-api.ts";
-import { VersionHistory } from "./sync/history.ts";
 import { IndexedDbIndexStore } from "./sync/index-store.ts";
 import { ProgressMeter } from "./sync/progress.ts";
 import { type AbandonableTransport, requestUrlTransport } from "./transport.ts";
 import { registerBenchmarkCommand } from "./ui/benchmark-modal.ts";
 import { ConflictsModal, type ConflictEntry } from "./ui/conflicts-modal.ts";
 import { GcModal } from "./ui/gc-modal.ts";
-import {
-  type HistoryDeps,
-  registerHistoryCommands,
-} from "./ui/history-modal.ts";
 import { retentionSection } from "./ui/retention-section.ts";
 import { ConfirmDevicesModal } from "./ui/confirm-devices-modal.ts";
 import { SetupModal } from "./ui/setup-modal.ts";
@@ -93,8 +88,6 @@ interface OpenSession {
   session: SyncSession;
   index: IndexedDbIndexStore;
   keys: VaultSubkeys;
-  history: VersionHistory;
-  vault: ObsidianVaultAdapter;
   /** Counts for long syncs (plan §6.6). */
   meter: ProgressMeter;
 }
@@ -176,7 +169,6 @@ export default class PrivateSyncPlugin extends Plugin {
       name: "Show sync conflicts",
       callback: () => new ConflictsModal(this.app, this).open(),
     });
-    registerHistoryCommands(this);
     registerBenchmarkCommand(this);
 
     this.addSettingTab(new SyncSettingTab(this.app, this));
@@ -237,26 +229,6 @@ export default class PrivateSyncPlugin extends Plugin {
     );
   }
 
-  /** What the version history UI needs; `null` while locked. */
-  historyDeps(): HistoryDeps | null {
-    const current = this.current;
-    if (!current) return null;
-    const { session } = current;
-    return {
-      history: current.history,
-      vault: current.vault,
-      deviceId: this.settings.deviceId,
-      sync: {
-        notifyChange: (path) => session.fileChanged(path),
-        flush: () => session.flush(),
-        get pendingPaths() {
-          return session.engine.pendingPaths;
-        },
-        syncedSha256: (path) => session.engine.syncedSha256(path),
-      },
-    };
-  }
-
   /** Where this device's X-Wing seed is remembered between launches. */
   get deviceKeyStore(): DeviceKeyStore {
     return new SecretStorageDeviceKeyStore(
@@ -309,8 +281,8 @@ export default class PrivateSyncPlugin extends Plugin {
   }
 
   /**
-   * Adds a section to the settings tab. Version history, device pairing and
-   * retention add theirs here.
+   * Adds a section to the settings tab. Device pairing and retention add
+   * theirs here.
    */
   registerSettingsSection(section: SettingsSection): void {
     const i = this.sections.findIndex((s) => s.id === section.id);
@@ -905,8 +877,7 @@ export default class PrivateSyncPlugin extends Plugin {
       onError: (error) => console.warn("privatesync: sync failed", error),
       abandonRequests: () => this.transport.abandonPending(),
     });
-    const history = new VersionHistory({ vaultId: s.vaultId, keys, api });
-    this.current = { session, index, keys, history, vault, meter };
+    this.current = { session, index, keys, meter };
     this.refreshStatus();
     void session.start();
   }

@@ -12,7 +12,6 @@ import type { ApiClient } from "./api.ts";
 import { decodeCommit, sha256Hex } from "./codec.ts";
 import { conflictCopyPath, keepBothResolver } from "./conflict.ts";
 import { planGc, runGc } from "./gc.ts";
-import { restoreVersion, VersionHistory } from "./history.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
 import { FakeServer } from "./testing/fake-server.ts";
 import { ManualClock } from "./testing/manual-clock.ts";
@@ -386,34 +385,6 @@ describe("a local save just before the engine acts", () => {
     expect(b.vault.text(copyPath)).toBe("from a");
     await a.sync();
     expect(a.vault.snapshot()).toEqual(b.vault.snapshot());
-  });
-
-  test("a history restore pushes the save before overwriting it", async () => {
-    const a = await device("device-A0000");
-    await a.write("note.md", "one");
-    await a.sync();
-    await a.write("note.md", "two");
-    await a.sync();
-    const history = new VersionHistory({
-      vaultId,
-      keys,
-      api: server.client("device-H0000"),
-    });
-    const oldest = (await history.versions("note.md")).at(-1)!;
-
-    const save = saveAt(
-      a.vault,
-      "write",
-      "note.md",
-      "note.md",
-      "saved meanwhile",
-    );
-    await restoreVersion({ history, vault: a.vault, sync: a.engine }, oldest);
-    await a.settle();
-    expect(save.fired()).toBe(true);
-    expect(a.vault.text("note.md")).toBe("one");
-    expect(pushedHashes().has(sha256Hex(enc("saved meanwhile")))).toBe(true);
-    expect(a.engine.pendingPaths).toEqual([]);
   });
 });
 

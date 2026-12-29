@@ -233,6 +233,26 @@ without asking. On older versions it asks on every launch.
 The "Lock" command, or Lock in the settings tab, forgets the keys until you
 unlock again. Keys are never written to `data.json`.
 
+## Deleted and overwritten files
+
+**A deleted or overwritten file can't be recovered from the server.** The plugin
+syncs only the latest version of each file and has no way to get an older one
+back. The server may still store old encrypted versions until you run "Clean up
+old versions", but you can't open or restore them.
+
+A deletion or an overwrite also syncs to your other devices. The only fallback
+is what Obsidian itself keeps on each device:
+
+- **Trash.** Obsidian moves deleted files to the trash chosen in its "Deleted
+  files" setting (Settings > Files and links). The plugin follows that setting
+  when it applies a deletion from another device. If it is set to delete
+  permanently, there is no copy.
+- **File recovery.** This core plugin keeps recent snapshots of your notes on the
+  device. Check that it is on under Settings > Core plugins. It does not cover
+  attachments such as images and PDFs.
+
+If you need more than that, back up the vault folder separately.
+
 ## The recovery key and your passphrase
 
 **If you lose your passphrase, your recovery key and every set-up device, your
