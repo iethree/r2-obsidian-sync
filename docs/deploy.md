@@ -141,10 +141,11 @@ curl -i https://sync.example.com/v1/vaults   # your Worker URL
 
 The workflow `.github/workflows/release.yml` runs on every push to `main`, and
 from the Actions tab (Run workflow). It runs `bun run check`, then
-`bun run deploy` from `apps/worker`, then publishes a plugin release if
-`apps/plugin/manifest.json` has a new version (see
-[install.md](install.md#with-brat)). Runs go one at a time, so an older commit
-never deploys over a newer one.
+`bun run deploy` from `apps/worker`, then publishes a plugin release if the
+plugin has changed since the last one (see [install.md](install.md#with-brat)).
+If a step fails, the later ones don't run. Runs go one at a time, in push order.
+Don't rerun an old run: it deploys that commit's Worker again, though it never
+releases that commit's plugin. The workflow never pushes to `main`.
 
 Before the first run:
 
@@ -245,14 +246,17 @@ lets Durable Objects write per day; past that, syncing stops until midnight UTC.
 
 Update the Worker first, then the plugin on every device. To update from 0.1.0,
 follow the steps in [install.md](install.md#update-from-010): sync every device
-between the two, because the first cleanup deletes old versions for good. An older
-plugin can't open the local database of a device that has been updated, so there
-is no way back.
+before you start, because the first cleanup deletes old versions for good. An
+older plugin can't open the local database of a device that has been updated, so
+there is no way back.
 
 To update the Worker, get the new code, run `bun install` in the repository root,
 then `bun run deploy` in `apps/worker`. Or push to `main` (see
-[Deploy from GitHub Actions](#deploy-from-github-actions)). While old and new
-versions are mixed:
+[Deploy from GitHub Actions](#deploy-from-github-actions)). A push also releases
+the plugin if it changed, and BRAT may install it right away. So while updating
+from 0.1.0, don't push until every device has synced.
+
+While old and new versions are mixed:
 
 - A new plugin with an old Worker syncs, but does not clean up. Restart Obsidian
   after you update the Worker, so that the plugin notices.

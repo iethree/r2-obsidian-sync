@@ -79,11 +79,12 @@ Code in `apps/plugin` and `packages/` also runs on phones, so it can't use Node
 or Bun APIs. The type check and tests enforce this.
 
 Pushing to `main` deploys the Worker with `bun run deploy`, and publishes a
-plugin release if the version in `apps/plugin/manifest.json` is new. For a
-custom domain, set the repository variable `WORKER_DOMAIN` (Settings > Secrets
-and variables > Actions > Variables) to the same hostname. If the Worker
-already has a custom domain and the variable is missing, the deploy fails on
-purpose instead of moving the Worker. See
+plugin release with the next version if the plugin's code has changed (see
+[With BRAT](docs/install.md#with-brat)). For a custom domain, set the repository
+variable `WORKER_DOMAIN` (Settings > Secrets and variables > Actions >
+Variables) to the same hostname. If the Worker already has a custom domain and
+the variable is missing, the deploy fails on purpose instead of moving the
+Worker. See
 [Deploy from GitHub Actions](docs/deploy.md#deploy-from-github-actions).
 
 The design is in [docs/technical-plan.md](docs/technical-plan.md). The automated

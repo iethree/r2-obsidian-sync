@@ -53,30 +53,38 @@ if they changed), then turn the plugin off and on, or restart Obsidian.
 plugins from the releases of a GitHub repository. It works the same on desktop
 and mobile, so it is the easier way to install on a phone.
 
-The workflow `.github/workflows/release.yml` publishes the releases. On each
-push to `main`, after the checks pass and the Worker is deployed (see
-[deploy.md](deploy.md#deploy-from-github-actions)), it reads `version` from
-`apps/plugin/manifest.json`. If there is no release with that tag yet, it
-builds `main.js` and creates one, with the tag set to exactly that version (no
-`v` prefix) and `main.js`, `manifest.json` and `styles.css` as assets.
+The workflow `.github/workflows/release.yml` publishes the releases, so you only
+push to `main`. After the checks pass and the Worker is deployed (see
+[deploy.md](deploy.md#deploy-from-github-actions)), it builds the plugin and
+compares it with the files of the last release:
 
-To publish a new version:
+- If they differ, it publishes a release with the next patch version, such as
+  `0.1.1` after `0.1.0`. This includes changes in the shared packages and
+  dependencies, and changes that an earlier run failed to release.
+- If they are the same, it publishes nothing. Changes only to docs, tests or the
+  Worker don't make a release.
 
-1. Set `version` in `apps/plugin/manifest.json` to a higher version. A version
-   with a suffix, such as `0.2.0-beta.1`, becomes a pre-release; BRAT installs
-   those too.
-2. Push to `main`. If the version already has a release, the workflow skips
-   the release step.
+The tag is exactly the version (no `v` prefix), and the assets are `main.js`,
+`manifest.json` and `styles.css`. The new version is written only into the
+released `manifest.json`, which is the one BRAT reads. The copy in the
+repository keeps a lower version, and that is fine.
 
-To publish by hand instead, build and create the release yourself:
+To choose the version yourself, set `version` in `apps/plugin/manifest.json`
+higher than every release, and push. That version is then released, even if
+nothing else changed:
+
+- `0.2.0` starts a new minor version. The next change becomes `0.2.1`.
+- `0.2.0-beta.1` starts a pre-release, which BRAT installs too. The next changes
+  become `0.2.0-beta.2` and so on, until you set `0.2.0`.
+
+To see what the next push would release, or to publish by hand if the workflow
+can't, use the [GitHub CLI](https://cli.github.com) with an up-to-date `main`:
 
 ```bash
 cd apps/plugin
-bun run build
-gh release create <version> main.js manifest.json styles.css --title <version>
+bun run release             # only reports; changes nothing on GitHub
+bun run release --publish   # publishes; needs the tip of main, without changes
 ```
-
-Use the version in `manifest.json` as `<version>`.
 
 Then, in each vault:
 
@@ -256,17 +264,19 @@ order:
    version you need: open the file's menu, choose "Show sync history", then
    "Restore this version". For deleted files, run the command "Restore a deleted
    file". Then make a copy of the vault folder.
-2. **Deploy the Worker.** Don't raise the plugin's version yet: BRAT could then
-   update a device before the others have synced. The old plugin keeps syncing
-   with the new Worker.
-3. **Sync every device with the old plugin.** Open Obsidian on each one, run
+2. **Sync every device with the old plugin.** Open Obsidian on each one, run
    "Sync now", and wait until it is done: a desktop shows "Sync: synced"; for a
    phone, check that its latest edits are on another device. This way no device
    still has edits that start from a version the cleanup deletes. A device you
    miss loses nothing, but edits it made offline may become conflict copies
-   instead of being merged.
-4. **Update the plugin on every device**, and restart Obsidian on each. With BRAT,
-   first publish a release with a higher version (see [With BRAT](#with-brat)).
+   instead of being merged. **Don't push to `main` before this is done:** a push
+   also releases the plugin, and BRAT may update a device right away.
+3. **Push to `main`.** This deploys the Worker, then publishes the plugin (see
+   [With BRAT](#with-brat)). If you set things up by hand, run `bun run deploy`
+   in `apps/worker`, then [build](#1-build) the plugin. The old plugin keeps
+   syncing with the new Worker.
+4. **Update the plugin on every device**, ideally on the same day, and restart
+   Obsidian on each.
 
 **You can't go back to 0.1.0 afterwards.** The updated plugin upgrades its local
 database on the device, and an older plugin can't open it.

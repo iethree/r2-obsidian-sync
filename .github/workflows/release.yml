@@ -1,6 +1,6 @@
 # On every push to main: check, deploy the Worker, then publish a plugin
-# release for BRAT if apps/plugin/manifest.json has a version with no release
-# yet. See docs/deploy.md and docs/install.md.
+# release for BRAT if the built plugin differs from the last release. Nothing
+# is pushed to main. See docs/deploy.md and docs/install.md.
 #
 # Repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
 # Repository variable: WORKER_DOMAIN, the Worker's custom domain (for example
@@ -68,42 +68,9 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - name: Read the plugin version
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(jq -r .version apps/plugin/manifest.json)
-          # Obsidian and BRAT expect the tag to be the bare manifest version.
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error file=apps/plugin/manifest.json::version '$version' is not x.y.z or x.y.z-pre"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if gh release view "$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "Release $version exists; bump version in apps/plugin/manifest.json to publish a new one."
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build main.js
-        if: steps.version.outputs.exists == 'false'
-        working-directory: apps/plugin
-        run: bun run build
-      - name: Create the release
-        if: steps.version.outputs.exists == 'false'
+      # Decides whether a release is needed and which version it gets.
+      - name: Release the plugin if it changed
         working-directory: apps/plugin
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # A version with a suffix (0.2.0-beta.1) is a pre-release. BRAT
-          # installs pre-releases too; Obsidian's own updater ignores them.
-          prerelease=()
-          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
-          gh release create "$VERSION" main.js manifest.json styles.css \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "$VERSION" \
-            --generate-notes \
-            "${prerelease[@]}"
+        run: bun run release --publish

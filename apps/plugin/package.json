@@ -8,7 +8,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "build": "bun build src/main.ts --outfile main.js --format=cjs --target=browser --external obsidian --external electron --external '@codemirror/*'"
+    "build": "bun build src/main.ts --outfile main.js --format=cjs --target=browser --external obsidian --external electron --external '@codemirror/*'",
+    "release": "bun scripts/release.ts"
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",
