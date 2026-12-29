@@ -284,8 +284,8 @@ describe("renames across commits", () => {
     expect(await downloads(() => c.sync())).toBe(1);
 
     await b.write("a.md", LINES.replace("six", "SIX"));
-    // The final version, and the base of the merge.
-    expect(await downloads(() => b.sync())).toBe(2);
+    // Only the final version: the base of the merge is on the device.
+    expect(await downloads(() => b.sync())).toBe(1);
     const merged = LINES.replace("one", "ONE!!").replace("six", "SIX");
     expect(b.vault.snapshot()).toEqual({ "c.md": merged });
     await a.sync();
@@ -381,7 +381,7 @@ describe("local edits against several pending remote edits", () => {
       () => a.write("a.md", LINES.replace("one", "1").replace("two", "2")),
     );
     await b.write("a.md", LINES.replace("six", "SIX"));
-    expect(await downloads(() => b.sync())).toBe(2);
+    expect(await downloads(() => b.sync())).toBe(1);
     expect(b.vault.snapshot()).toEqual({
       "a.md": LINES.replace("one", "1")
         .replace("two", "2")
@@ -722,6 +722,8 @@ describe("random histories", () => {
         expect([...conflicts, ...b.conflicts()], context).toEqual([]);
         const stored = await b.index.load();
         expect(stored.state.unfinished, context).toBeUndefined();
+        const bases = await b.bases();
+        expect(bases.stored, context).toEqual(bases.wanted);
         expect(
           stored.files.map((f) => [f.path, f.syncedSha256]).sort(),
           context,
@@ -783,6 +785,10 @@ describe("random histories", () => {
       for (const text of mine) expect(texts, `seed ${seed}`).toContain(text);
       expect(a.vault.snapshot(), `seed ${seed}`).toEqual(b.vault.snapshot());
       expect(b.engine.pendingPaths).toEqual([]);
+      for (const d of [a, b]) {
+        const bases = await d.bases();
+        expect(bases.stored, `seed ${seed}`).toEqual(bases.wanted);
+      }
     }
   });
 });

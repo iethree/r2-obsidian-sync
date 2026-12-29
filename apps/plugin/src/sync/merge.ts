@@ -83,10 +83,10 @@ function parsesAsJson(text: string): boolean {
 }
 
 /**
- * Merges both sides' edits to a text file against the base version from
- * history. Writes a conflict copy instead when the file is not text, either
- * side is too big, there is no base (the file was new on both sides, or its
- * chunks are gone), the edits overlap, or a merged `.json`/`.canvas` file no
+ * Merges both sides' edits to a text file against the version both started
+ * from. Writes a conflict copy instead when the file is not text, either side
+ * is too big, there is no base (the file was new on both sides, or neither
+ * this device nor the server has it), the edits overlap, or a merged `.json`/`.canvas` file no
  * longer parses.
  */
 export function mergeResolver(
@@ -97,6 +97,8 @@ export function mergeResolver(
   const copy: ConflictResolution = { kind: "copy" };
 
   return {
+    usesBase: (path, size) =>
+      size <= maxBytes && extensions.has(extensionOf(path)),
     async resolve(input: ConflictInput): Promise<ConflictResolution> {
       const ext = extensionOf(input.path);
       const { base, remote } = input;
@@ -105,7 +107,7 @@ export function mergeResolver(
         return copy;
       }
       const remoteData = await remote.load();
-      // History may have been pruned (plan §4.4). Without a base, keep both.
+      // Neither on this device nor on the server. Without a base, keep both.
       const baseData = await base.load().catch(() => null);
       if (!baseData) return copy;
       const baseText = decodeText(baseData);

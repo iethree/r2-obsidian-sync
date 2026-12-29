@@ -9,7 +9,10 @@ import {
   type SyncEngineOptions,
   type SyncEvent,
 } from "../engine.ts";
+import { sha256Hex } from "../codec.ts";
 import { MemoryIndexStore } from "../index-store.ts";
+import { mergeResolver } from "../merge.ts";
+import { unpackBase } from "../merge-bases.ts";
 import type { Clock, IndexStore } from "../types.ts";
 import type { FakeServer } from "./fake-server.ts";
 import { MemoryVault } from "./memory-vault.ts";
@@ -81,6 +84,30 @@ export class TestDevice {
 
   conflicts() {
     return this.events.filter((e) => e.type === "conflict");
+  }
+
+  /**
+   * The hashes of the merge bases in the index store, each checked against
+   * its content, and those the saved records of `mergeResolver` files need.
+   */
+  async bases(
+    isExcluded: (path: string) => boolean = () => false,
+  ): Promise<{ stored: string[]; wanted: string[] }> {
+    const stored = await this.index.baseKeys();
+    for (const sha256 of stored) {
+      const base = await this.index.loadBase(sha256);
+      if (!base || sha256Hex(await unpackBase(base)) !== sha256) {
+        throw new Error(`damaged base ${sha256}`);
+      }
+    }
+    const wanted = new Set<string>();
+    for (const f of (await this.index.load()).files) {
+      if (f.syncedSha256 === null || isExcluded(f.path)) continue;
+      if (mergeResolver().usesBase!(f.path, f.syncedSize)) {
+        wanted.add(f.syncedSha256);
+      }
+    }
+    return { stored: stored.sort(), wanted: [...wanted].sort() };
   }
 
   private track(p: Promise<void>): void {

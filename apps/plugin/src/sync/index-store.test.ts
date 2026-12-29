@@ -55,6 +55,33 @@ for (const [name, make] of stores) {
       });
     });
 
+    test("keeps merge bases apart from the index", async () => {
+      const store = await make();
+      const base = (n: number) => ({
+        sha256: `${n}`.repeat(64),
+        encoding: "raw" as const,
+        data: new Uint8Array([n]),
+      });
+      await store.write({
+        putFiles: [record("a.md")],
+        putBases: [base(1), base(2)],
+      });
+      await store.write({
+        putBases: [base(3)],
+        deleteBases: [base(1).sha256, "none"],
+      });
+      expect((await store.baseKeys()).sort()).toEqual(
+        [2, 3].map((n) => base(n).sha256),
+      );
+      expect(await store.loadBase(base(2).sha256)).toEqual(base(2));
+      expect(await store.loadBase(base(1).sha256)).toBeUndefined();
+      expect(Object.keys(await store.load()).sort()).toEqual([
+        "files",
+        "pending",
+        "state",
+      ]);
+    });
+
     test("does not share objects with the caller", async () => {
       const store = await make();
       const r = record("a.md");
@@ -78,4 +105,42 @@ test("IndexedDbIndexStore persists across connections", async () => {
   expect((await second.load()).state.lastSeq).toBe(5);
   const other = await IndexedDbIndexStore.open("vault_other0000", factory);
   expect((await other.load()).files).toEqual([]);
+});
+
+describe("leaving a vault", () => {
+  const base = {
+    sha256: "a".repeat(64),
+    encoding: "raw" as const,
+    data: new Uint8Array([1]),
+  };
+
+  test("clearBases removes the note text and keeps the index", async () => {
+    const factory = new IDBFactory();
+    const store = await IndexedDbIndexStore.open("vault_0123456789", factory);
+    await store.write({ putFiles: [record("a.md")], putBases: [base] });
+    store.close();
+    await IndexedDbIndexStore.clearBases("vault_0123456789", factory);
+    const again = await IndexedDbIndexStore.open("vault_0123456789", factory);
+    expect(await again.baseKeys()).toEqual([]);
+    expect((await again.load()).files).toEqual([record("a.md")]);
+  });
+
+  test("remove deletes the database once it is closed", async () => {
+    const factory = new IDBFactory();
+    const store = await IndexedDbIndexStore.open("vault_0123456789", factory);
+    await store.write({ putFiles: [record("a.md")], putBases: [base] });
+    const removed = IndexedDbIndexStore.remove("vault_0123456789", factory);
+    store.close();
+    await removed;
+    expect(await factory.databases()).toEqual([]);
+  });
+});
+
+test("a write that throws half way changes nothing", async () => {
+  const store = await IndexedDbIndexStore.open("v", new IDBFactory());
+  const bad = { ...record("b.md"), mtime: (() => {}) as unknown as number };
+  await expect(
+    store.write({ putFiles: [record("a.md"), bad] }),
+  ).rejects.toThrow();
+  expect((await store.load()).files).toEqual([]);
 });

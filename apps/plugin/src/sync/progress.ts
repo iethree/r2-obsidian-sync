@@ -116,9 +116,9 @@ export class ProgressMeter {
   /** The VaultAdapter with file reads and writes counted. */
   vault(inner: VaultAdapter): VaultAdapter {
     return withOverrides<VaultAdapter>(inner, {
-      read: async (path) => {
-        const data = await inner.read(path);
-        if (!this.seen.has(path)) {
+      read: async (path, options) => {
+        const data = await inner.read(path, options);
+        if (!options?.background && !this.seen.has(path)) {
           this.seen.add(path);
           this.bump(() => {
             this.s.filesRead++;

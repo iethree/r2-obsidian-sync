@@ -7,7 +7,10 @@ export interface ConflictVersion {
   sha256: string;
   size: number;
   chunks: string[];
-  /** Downloads and decrypts the version (and checks its hash). */
+  /**
+   * The version's content, with its hash checked: from this device if it is
+   * the base and stored here, else downloaded.
+   */
   load(): Promise<Uint8Array>;
 }
 
@@ -38,6 +41,12 @@ export type ConflictResolution =
   | { kind: "merged"; data: Uint8Array };
 
 export interface ConflictResolver {
+  /**
+   * Whether `resolve` could use the base of a file with this path and size.
+   * The engine keeps the last synced content of those files on the device
+   * (merge-bases.ts). Without this method it keeps none.
+   */
+  usesBase?(path: string, size: number): boolean;
   resolve(conflict: ConflictInput): Promise<ConflictResolution>;
 }
 

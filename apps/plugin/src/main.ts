@@ -663,7 +663,16 @@ export default class PrivateSyncPlugin extends Plugin {
 
   /** Connects this Obsidian vault to a remote vault, then unlocks it. */
   async connectVault(mk: Uint8Array, vault: RemoteVault): Promise<void> {
-    this.stopSession();
+    const stopped = this.stopSession();
+    const { vaultId: oldVaultId, deviceId } = this.settings;
+    if (oldVaultId !== "" && oldVaultId !== vault.vaultId) {
+      // Keep the old vault's index, but not its note text. Best effort, and
+      // not awaited: a request still in flight can take a while to give up.
+      const old = `${oldVaultId}.${deviceId}`;
+      void stopped
+        .then(() => IndexedDbIndexStore.clearBases(old))
+        .catch((e) => console.warn("privatesync: could not clear bases", e));
+    }
     this.settings.vaultId = vault.vaultId;
     this.settings.vaultName = vault.name;
     this.settings.wrappedVK = vault.record.wrappedVK;
@@ -687,9 +696,19 @@ export default class PrivateSyncPlugin extends Plugin {
     this.refreshStatus();
   }
 
-  /** Forgets the server, device and vault. Local files stay as they are. */
+  /**
+   * Forgets the server, device and vault, and deletes the local index with
+   * its copies of note text. The vault's files stay as they are.
+   */
   async disconnect(): Promise<void> {
     await this.lock();
+    const { vaultId, deviceId } = this.settings;
+    if (vaultId !== "" && deviceId !== "") {
+      // Not awaited: it waits for the stopped session to close the index.
+      void IndexedDbIndexStore.remove(`${vaultId}.${deviceId}`).catch((e) =>
+        console.warn("privatesync: could not delete the local index", e),
+      );
+    }
     Object.assign(this.settings, {
       serverUrl: "",
       deviceId: "",
@@ -882,18 +901,20 @@ export default class PrivateSyncPlugin extends Plugin {
     void session.start();
   }
 
-  private stopSession(): void {
+  /** Resolves once the session has let go of its index. */
+  private stopSession(): Promise<void> {
     const current = this.current;
-    if (!current) return;
+    if (!current) return Promise.resolve();
     this.current = null;
     this.progressNotices.dispose();
     current.session.stop();
     // A push may still be running; close the index once it settles.
-    void current.session.engine.idle().finally(() => {
+    const stopped = current.session.engine.idle().finally(() => {
       current.index.close();
       wipeSubkeys(current.keys);
     });
     this.refreshStatus();
+    return stopped;
   }
 }
 

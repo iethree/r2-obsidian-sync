@@ -21,6 +21,7 @@ and a fake server.
 | `chunk-source.ts` | `ChunkSource`: every chunk download goes through it; one limit for all files         |
 | `conflict.ts`     | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
 | `merge.ts`        | `mergeResolver`: the default, a three-way merge for text files                       |
+| `merge-bases.ts`  | `MergeBases`: last synced content of text files, kept on the device for merges       |
 | `snapshot.ts`     | The server log as data: decrypted commits, files folded from a checkpoint            |
 | `checkpoints.ts`  | `CheckpointWriter`: a checkpoint every N commits                                     |
 | `gc.ts`           | Retention policies, `planGc` (the dry run) and `runGc`                               |
@@ -97,7 +98,8 @@ a file that ends up deleted.
   file that needs more than the limit is downloaded alone, and so takes the
   file plus 3 chunks, as in plan §6.6. In practice, notes reach 8 requests
   and large attachments fewer. Settling a conflict adds the local file and
-  the merge base (text up to 2 MiB), for one file at a time.
+  the merge base (text up to 2 MiB), for one file at a time. Text waiting to
+  be stored as a merge base adds up to about 8 MiB; then the index is saved.
 
 Files finish in any order, but they are applied one at a time: the decision,
 conflict handling, the guarded write and the index save. So two files cannot
@@ -131,9 +133,10 @@ where the file is now, until the pull is done.
 /commits` answers 410 `commits_pruned`. The engine then plans from the latest
 checkpoint as if it had read the commits in between: a synced path missing
 from the checkpoint is a remote delete, and each file in it that differs from
-the synced version is a remote put, with the conflict rules below. Unpushed changes survive. The base version of a
-local edit is usually gone by then, so a text edit that both sides made
-becomes a conflict copy instead of a merge. A `reloaded` event tells the UI.
+the synced version is a remote put, with the conflict rules below. Unpushed
+changes survive. The server no longer has the version a local edit started
+from, but the device does (see Merge bases), so text edits still merge. A
+`reloaded` event tells the UI.
 
 **Guarded changes.** The engine decides what to do with a file from a read,
 then waits (for a download, a merge base) before it acts, and the user can
@@ -186,12 +189,12 @@ its old version is not used as a merge base.
 - **Remote put, local edit, different content:** the `ConflictResolver`
   decides. The default, `mergeResolver` (`merge.ts`), does a line-based
   three-way merge with `node-diff3` for `.md`, `.canvas`, `.txt` and `.json`
-  files. The base is the version this device last synced, downloaded from
-  the server. A clean merge replaces the local file, is pushed as a normal
+  files. The base is the version this device last synced, kept on the device
+  (see Merge bases) or else downloaded from the server. A clean merge replaces the local file, is pushed as a normal
   edit on top of the remote version, and emits a `conflict` event with kind
   `merged`. Edits to the same or adjacent lines, a file of another type, a
-  file over 2 MiB, invalid UTF-8, a missing base (new on both sides, or its
-  chunks are gone) or a merged JSON file that no longer parses all give a
+  file over 2 MiB, invalid UTF-8, a missing base (new on both sides, or
+  neither the device nor the server has it) or a merged JSON file that no longer parses all give a
   conflict copy instead: the local file stays, and the remote version is
   written as `name (conflict <device> <yyyy-mm-dd hh.mm>).ext`. Both are then
   pushed, and a `conflict` event with kind `both-modified` and the
@@ -209,6 +212,54 @@ its old version is not used as a merge base.
   rename is then pushed as a rename of the remote version.
 - **Same content on both sides:** no conflict; the index adopts the remote
   version.
+
+## Merge bases
+
+Plan §4.2. A merge needs the version both sides started from, and the server
+may have deleted it. So the device keeps the last synced content of every file
+the resolver could merge (`ConflictResolver.usesBase`: the text types up to
+2 MiB, not excluded).
+
+**Why all of them.** Storing a base only when a file is about to change would
+take less space, but nobody asks the plugin first. Obsidian and other apps
+write files directly, also while the plugin is not running, and by the time
+the engine sees the edit the old content is gone.
+
+**Storage.** The `bases` object store of the index database, keyed by the
+SHA-256 of the content, which is the record's `syncedSha256`. So a base always
+belongs to the version the record names, a rename changes nothing, and equal
+files share one entry. The content is compressed with `CompressionStream`
+(deflate), or stored as it is if that is not smaller or the web view lacks it
+(iOS before 16.4). Measured on 4,000 Markdown files, a 2 KB note takes about
+42% of its size, an 8 KB one 33%. A vault with 5,000 notes of 2 KB (10 MB of
+text) needs about 4 to 5 MB. Attachments cost nothing.
+
+**Keeping them right.** `MergeBases.track` runs on every change of an index
+record. It counts the paths that use each hash. New content (what was pushed
+or downloaded, not what is on disk by then) is held until the next index save,
+which writes it in the same transaction as the records. That save also removes
+the hashes no path uses any more: the file was edited, deleted, excluded or
+renamed to another type. A save writes only new bases. The engine keeps just
+the hashes in memory and reads one base when a merge needs it. The content
+must match the hash, or it counts as missing.
+
+**Filling.** After each sync, `fillBases` looks for bases that are missing: an
+index from before bases were kept, a path no longer excluded, a base that
+could not be stored. If the file's content still has the synced hash, that is
+the base. It reads up to 32 files or 4 MiB at a time, between pushes and
+pulls, and never downloads anything. What is missing is worked out from the
+index at each start, so it can be interrupted at any point. Unused entries
+are found and removed at the start too.
+
+**Failures.** If a save with bases fails (storage full), the index is saved
+without them, sync goes on, and the affected files have no base. Filling
+stops until a base can be stored again. A file without a base falls back to
+the server, then to a conflict copy.
+
+**Leaving a vault.** The bases are note text. Disconnecting deletes the
+database (`IndexedDbIndexStore.remove`), and connecting to another vault
+removes the old one's bases (`clearBases`). A plugin from before version 2 of
+the database cannot open it after the upgrade.
 
 ## Checkpoints and GC
 

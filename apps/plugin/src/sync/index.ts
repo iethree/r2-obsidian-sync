@@ -11,6 +11,7 @@ export * from "./errors.ts";
 export * from "./gc.ts";
 export * from "./http-api.ts";
 export * from "./index-store.ts";
+export * from "./merge-bases.ts";
 export * from "./merge.ts";
 export * from "./pull-plan.ts";
 export * from "./queue.ts";

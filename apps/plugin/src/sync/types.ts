@@ -26,7 +26,11 @@ export interface VaultAdapter {
   list(): Promise<string[]>;
   /** `null` if there is no file at `path`. */
   stat(path: string): Promise<FileStat | null>;
-  read(path: string): Promise<Uint8Array>;
+  /**
+   * `background`: a read the user is not waiting for, which progress shown
+   * to them should leave out.
+   */
+  read(path: string, options?: { background?: boolean }): Promise<Uint8Array>;
   /**
    * Writes `data` to `path` if the file there still has the SHA-256
    * `expected` (`null`: if there is no file), creating parent folders as
@@ -152,10 +156,22 @@ export interface StoredIndex {
   pending: PendingChanges;
 }
 
+/** The content of a synced version, kept to merge against (plan §4.3). */
+export interface StoredBase {
+  /** Of the content itself, not of `data`. */
+  sha256: string;
+  /** How `data` holds the content. */
+  encoding: "raw" | "deflate";
+  data: Uint8Array;
+}
+
 /** One atomic update of the index. */
 export interface IndexBatch {
   putFiles?: FileRecord[];
   deleteFiles?: string[];
+  putBases?: StoredBase[];
+  /** Hashes of the bases to remove. */
+  deleteBases?: string[];
   state?: SyncState;
   pending?: PendingChanges;
 }
@@ -163,9 +179,15 @@ export interface IndexBatch {
 /**
  * Persistent storage for one vault's local index (plan §4.2). The engine
  * loads it once and then writes through it. Each `write` must be atomic.
+ *
+ * Merge bases are the exception: `load` leaves them out, since together they
+ * are as big as all the notes, and they are read one at a time.
  */
 export interface IndexStore {
   load(): Promise<StoredIndex>;
+  /** The hashes of the stored bases, without their contents. */
+  baseKeys(): Promise<string[]>;
+  loadBase(sha256: string): Promise<StoredBase | undefined>;
   write(batch: IndexBatch): Promise<void>;
 }
 

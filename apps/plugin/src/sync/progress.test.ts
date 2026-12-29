@@ -65,6 +65,17 @@ const zero: ProgressSnapshot = {
 };
 
 describe("ProgressMeter", () => {
+  test("leaves out background reads", async () => {
+    const meter = new ProgressMeter({ clock });
+    const inner = new MemoryVault(clock);
+    await inner.writeText("a.md", "a");
+    const vault = meter.vault(inner);
+    await vault.read("a.md", { background: true });
+    expect(meter.started).toBe(false);
+    await vault.read("a.md");
+    expect(meter.snapshot().filesRead).toBe(1);
+  });
+
   test("counts a first push and a first pull, one run each", async () => {
     const meterA = new ProgressMeter({ clock });
     const a = await meteredDevice("device-A0000", meterA);

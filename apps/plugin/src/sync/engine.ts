@@ -40,6 +40,7 @@ import {
   SyncError,
 } from "./errors.ts";
 import { mergeResolver } from "./merge.ts";
+import { type BaseChanges, MergeBases } from "./merge-bases.ts";
 import {
   type PlannedMove,
   type PlannedPut,
@@ -175,6 +176,13 @@ const SAVE_EVERY_BYTES = 8 * 1024 * 1024;
  */
 const FILES_PER_DOWNLOAD_SLOT = 2;
 
+/**
+ * How many files a step of `fillBases` reads. Pushes and pulls wait for a step
+ * to finish, so it is short.
+ */
+const FILL_FILES = 32;
+const FILL_BYTES = 4 * 1024 * 1024;
+
 /** Thrown when applying a put turns out to need its content. */
 class ContentNeeded extends Error {}
 
@@ -222,6 +230,10 @@ export class SyncEngine {
   private inflight: ChangeBatch | null = null;
   private halted: RollbackError | null = null;
   private closed = false;
+  /** The last synced content of the files the resolver could merge. */
+  private readonly bases: MergeBases;
+  /** `fillBases` is running. */
+  private filling = false;
   /** Every chunk download goes through here, so they share one limit. */
   private readonly chunks: ChunkSource;
   /** Stops the downloads of the pull being applied. */
@@ -247,6 +259,12 @@ export class SyncEngine {
       maxBatchBytes: options.maxBatchBytes ?? 32 * 1024 * 1024,
       maxChangesPerCommit: options.maxChangesPerCommit ?? 500,
     };
+    const { isExcluded, resolver } = this.o;
+    this.bases = new MergeBases(
+      options.index,
+      (path, size) =>
+        (resolver.usesBase?.(path, size) ?? false) && !isExcluded(path),
+    );
     this.chunks = new ApiChunkSource(
       options.api,
       options.vaultId,
@@ -271,6 +289,7 @@ export class SyncEngine {
     const stored = await options.index.load();
     engine.state = { ...stored.state };
     for (const f of stored.files) engine.files.set(f.path, f);
+    await engine.bases.open(stored.files);
     engine.queue.load(stored.pending);
     return engine;
   }
@@ -388,8 +407,56 @@ export class SyncEngine {
           });
         }
         throw e;
+      } finally {
+        // Also after a failure: an offline device needs its bases most.
+        void this.fillBases();
       }
     });
+  }
+
+  /**
+   * Stores the merge bases that are missing, from files whose content is
+   * still the synced one. It downloads nothing. An index made before bases
+   * were kept is filled this way; later, a base is stored along with the
+   * record that needs it, and few are missing.
+   *
+   * It works in short steps between pushes and pulls. What is missing is
+   * worked out again on every start, so it can stop at any point.
+   */
+  private async fillBases(): Promise<void> {
+    if (this.filling) return;
+    this.filling = true;
+    try {
+      while (!this.closed && this.bases.toFill().length > 0) {
+        await this.mutex.run(() => this.fillStep());
+      }
+    } catch {
+      // The index could not be saved. The next sync reports that.
+    } finally {
+      this.filling = false;
+    }
+  }
+
+  private async fillStep(): Promise<void> {
+    let bytes = 0;
+    for (const path of this.bases.toFill().slice(0, FILL_FILES)) {
+      if (this.closed || bytes >= FILL_BYTES) break;
+      const size = this.files.get(path)?.syncedSize;
+      const sha256 = this.bases.missingAt(path);
+      // Whatever happens, do not try this file over and over.
+      this.bases.giveUp(path);
+      try {
+        const st = await this.o.vault.stat(path);
+        if (!st || st.size !== size) continue;
+        const data = await this.o.vault.read(path, { background: true });
+        bytes += data.length;
+        if (sha256Hex(data) !== sha256) continue;
+        this.bases.track(path, this.files.get(path), data);
+      } catch {
+        // Unreadable, or gone: no base for this one.
+      }
+    }
+    if (this.bases.stagedBytes > 0) await this.persist();
   }
 
   /** Writes a checkpoint if `lastSeq` crossed a multiple of the interval. */
@@ -434,8 +501,13 @@ export class SyncEngine {
     await this.o.index.write({ pending: this.pending() });
   }
 
-  /** Writes the touched records, the state and the queue in one batch. */
+  /**
+   * Writes the touched records, the merge bases, the state and the queue in
+   * one batch. If the bases cannot be stored, it writes the rest.
+   */
   private async persist(): Promise<void> {
+    // First: compressing takes a while, and the queue may change meanwhile.
+    const bases = await this.bases.changes();
     const touched = this.touched;
     this.touched = new Map();
     const putFiles: FileRecord[] = [];
@@ -444,14 +516,18 @@ export class SyncEngine {
       if (rec) putFiles.push(rec);
       else deleteFiles.push(path);
     }
-    try {
-      await this.o.index.write({
+    const write = (part: BaseChanges) =>
+      this.o.index.write({
         putFiles,
         deleteFiles,
+        ...part,
         state: { ...this.state },
         pending: this.pending(),
       });
+    try {
+      this.bases.saved(await writeWithBases(bases, write));
     } catch (e) {
+      this.bases.saved(NO_BASES);
       for (const [path, rec] of touched) {
         if (!this.touched.has(path)) this.touched.set(path, rec);
       }
@@ -467,10 +543,15 @@ export class SyncEngine {
 
   // ------------------------------------------------------------ index state
 
+  /**
+   * `content` is the content of `synced`, if at hand and not in `local`. It
+   * becomes the merge base for `path`.
+   */
   private setRecord(
     path: string,
     local: LocalFile | null,
     synced: SyncedVersion | null,
+    content?: Uint8Array,
   ): void {
     if (!local && !synced) {
       this.removeRecord(path);
@@ -490,6 +571,8 @@ export class SyncEngine {
     };
     this.files.set(path, rec);
     this.touched.set(path, rec);
+    const same = local && local.sha256 === synced?.sha256;
+    this.bases.track(path, rec, content ?? (same ? local.data : undefined));
   }
 
   /** Records that the server now has `v` at `path`. The local file is as it was. */
@@ -505,12 +588,14 @@ export class SyncEngine {
     };
     this.files.set(rec.path, updated);
     this.touched.set(rec.path, updated);
+    this.bases.track(rec.path, updated);
   }
 
   private removeRecord(path: string): void {
     if (!this.files.has(path)) return;
     this.files.delete(path);
     this.touched.set(path, null);
+    this.bases.track(path, undefined);
   }
 
   // ---------------------------------------------------------------- vault io
@@ -588,7 +673,7 @@ export class SyncEngine {
       this.dropEcho(path, sha256);
       return null;
     }
-    return { sha256, size: data.length, mtime: st.mtime };
+    return { sha256, size: data.length, mtime: st.mtime, data };
   }
 
   /** Deletes `path` if it still has the hash `expected`. False if it changed. */
@@ -655,6 +740,15 @@ export class SyncEngine {
       size: v.size,
       chunks: [...v.chunks],
       load: () => this.download(v),
+    };
+  }
+
+  /** The version a merge starts from: from this device, else the server. */
+  private baseVersion(v: SyncedVersion): ConflictVersion {
+    return {
+      ...this.version(v),
+      load: async () =>
+        (await this.bases.load(v.sha256)) ?? (await this.download(v)),
     };
   }
 
@@ -759,7 +853,12 @@ export class SyncEngine {
     const applied = async (size = 0) => {
       files++;
       bytes += size;
-      if (files < SAVE_EVERY_FILES && bytes < SAVE_EVERY_BYTES) return;
+      if (
+        files < SAVE_EVERY_FILES &&
+        Math.max(bytes, this.bases.stagedBytes) < SAVE_EVERY_BYTES
+      ) {
+        return;
+      }
       files = 0;
       bytes = 0;
       await this.persist();
@@ -966,7 +1065,7 @@ export class SyncEngine {
           deviceId: origin.deviceId,
           ts: origin.ts,
         },
-        base: base && this.version(base),
+        base: base && this.baseVersion(base),
       });
       if (resolution.kind === "merged") {
         const written = await this.replaceFile(
@@ -975,7 +1074,7 @@ export class SyncEngine {
           resolution.data,
         );
         if (!written) return false;
-        this.setRecord(path, written, synced);
+        this.setRecord(path, written, synced, data);
         if (written.sha256 !== synced?.sha256) this.queue.add(path);
         this.emit({
           type: "conflict",
@@ -995,7 +1094,7 @@ export class SyncEngine {
       this.setRecord(copyPath, copy, null);
       // Keep the local file, now as an edit on top of `synced`. It is queued,
       // so a save since `local` was read is pushed with its own content.
-      this.setRecord(path, local, synced);
+      this.setRecord(path, local, synced, data);
       this.queue.add(path);
       this.queue.add(copyPath);
       this.emit({
@@ -1033,16 +1132,23 @@ export class SyncEngine {
       const target = await this.readLocal(to, attempt === 0);
       if (!target) return false;
       let done = true;
+      /** The content of `v`. */
+      let content: Uint8Array | undefined;
       if (target.sha256 === base.sha256) {
+        content = await remote();
         const written = await this.replaceFile(
           to,
           target.sha256,
-          await remote(),
+          content,
           v.mtime,
         );
         if (written) this.setRecord(to, written, null);
         done = written !== null;
-      } else if (target.sha256 !== v.sha256) {
+      } else if (target.sha256 === v.sha256) {
+        const file = target.data ? target : await this.readLocal(to, false);
+        if (file?.sha256 === v.sha256) content = file.data;
+      } else {
+        content = await remote();
         done = await this.resolveConflict(to, target, v, base, origin, null, {
           remote,
           copyOnly: attempt >= MAX_MERGE_ATTEMPTS,
@@ -1051,7 +1157,7 @@ export class SyncEngine {
       if (done) {
         // `path` keeps the server's version, so the pending rename is pushed
         // as a rename of it, and any difference at `to` as a put after it.
-        this.setRecord(path, null, v);
+        this.setRecord(path, null, v, content);
         return true;
       }
     }
@@ -1434,7 +1540,11 @@ export class SyncEngine {
     const paths = new Set(
       (await this.o.vault.list()).filter((p) => !isExcluded(p)),
     );
-    for (const p of this.files.keys()) if (!isExcluded(p)) paths.add(p);
+    for (const [p, rec] of this.files) {
+      if (!isExcluded(p)) paths.add(p);
+      // The exclusions may have changed.
+      this.bases.track(p, rec);
+    }
     for (const path of paths) {
       const local = await this.readLocal(path, true);
       const rec = this.files.get(path);
@@ -1448,10 +1558,36 @@ export class SyncEngine {
         (rec.mtime !== local.mtime || rec.size !== local.size)
       ) {
         this.setRecord(path, local, synced);
+        if (this.bases.stagedBytes >= SAVE_EVERY_BYTES) await this.persist();
       }
     }
     await this.persist();
   }
+}
+
+const NO_BASES: BaseChanges = { putBases: [], deleteBases: [] };
+
+/**
+ * Saves the index with `bases`. If that fails (storage full, say), tries only
+ * removing bases, which makes room, and then leaving them alone. Returns the
+ * changes that were made. Throws if the index itself cannot be saved.
+ */
+async function writeWithBases(
+  bases: BaseChanges,
+  write: (part: BaseChanges) => Promise<void>,
+): Promise<BaseChanges> {
+  const parts = [NO_BASES];
+  if (bases.deleteBases.length > 0) parts.unshift({ ...bases, putBases: [] });
+  if (bases.putBases.length > 0) parts.unshift(bases);
+  for (const [i, part] of parts.entries()) {
+    try {
+      await write(part);
+      return part;
+    } catch (e) {
+      if (i === parts.length - 1) throw e;
+    }
+  }
+  return NO_BASES;
 }
 
 function closedError(): SyncError {

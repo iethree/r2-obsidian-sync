@@ -290,15 +290,18 @@ describe("a device behind a GC", () => {
 
     await b.sync();
     expect(b.events).toContainEqual({ type: "reloaded", seq: 4, fromSeq: 1 });
-    // GC deleted the version both edits started from, so there is no base
-    // to merge with: b keeps its edit and gets a's as a conflict copy.
-    const conflicts = b.conflicts();
-    expect(conflicts).toHaveLength(1);
-    const copyPath = (conflicts[0] as { copyPath: string }).copyPath;
-    expect(copyPath).toStartWith("conflict (conflict remote ");
+    // GC deleted the version both edits started from, but b still has it.
+    expect(b.conflicts()).toEqual([
+      {
+        type: "conflict",
+        kind: "merged",
+        path: "conflict.md",
+        deviceId: "remote",
+      },
+    ]);
+    const merged = "ONE\ntwo\nTHREE\n";
     const expected = {
-      "conflict.md": "one\ntwo\nTHREE\n",
-      [copyPath]: "ONE\ntwo\nthree\n",
+      "conflict.md": merged,
       "edited.md": "v3",
       "moved.md": "moves",
       "new.md": "new on a",
@@ -308,9 +311,7 @@ describe("a device behind a GC", () => {
     expect(b.vault.snapshot()).toEqual(expected);
     await a.sync();
     expect(a.vault.snapshot()).toEqual(expected);
-    expect(b.engine.record("conflict.md")?.syncedSha256).toBe(
-      sha("one\ntwo\nTHREE\n"),
-    );
+    expect(b.engine.record("conflict.md")?.syncedSha256).toBe(sha(merged));
   });
 
   test("a local edit of a file deleted behind the checkpoint is kept", async () => {

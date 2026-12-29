@@ -49,6 +49,7 @@ Cost: one small Worker deployment. That fits easily within a personal Workers pl
 
 **Does not protect against:**
 - A compromised unlocked device.
+- Someone who can read the files of a device. The vault itself is not encrypted on the device, and the plugin's IndexedDB holds a second, unencrypted copy of the synced text of notes (§4.2), next to paths and hashes. It never holds keys. That copy lives in Obsidian's app data, not in the vault folder, so deleting or encrypting the vault folder does not cover it. A deleted, excluded or changed note's old text is removed from it at the next sync, though the browser engine may leave traces on disk for a while. Disconnecting the vault in settings deletes the database; uninstalling the plugin without that does not.
 - Denial of service, or the server deleting or holding back data. Clients do detect rollback of the commit sequence, and of the device registry to a version older than one they have seen. A device that has never seen a newer registry cannot tell.
 - Trust on first use when an account made before the device registry is upgraded: the first device to unlock after the update asks the user to confirm the devices the server lists, and the first keyring write sets the management key. A server already compromised at that moment, or a stolen token used before it, could get in first.
 - Metadata: the server sees object counts, rough sizes, edit timing and which device made a commit. Optional size padding (§3.5) reduces what sizes reveal.
@@ -125,11 +126,12 @@ A decrypted commit:
 ### 4.2 Local state (in the plugin's IndexedDB, keyed by vault ID)
 - For each path: `{sha256, size, mtime, syncedSeq, syncedSha256}`.
 - The pending-change queue, the device ID, and the last `seq` seen.
+- Merge bases: the last synced content of each text file that can be merged (§4.3), up to 2 MiB each, compressed and keyed by its SHA-256. It is written in the same transaction as the file's entry, and removed once no file uses it. Every such file has one, since other apps overwrite files without telling the plugin first. This takes about 40% of the size of the text: some 4 to 5 MB for 5,000 notes of 2 KB. Existing installs fill it from files whose content still matches `syncedSha256`, without downloading. If it cannot be stored, sync goes on without it.
 - While a pull that renames files is being applied: the final version of each renamed file and where the file is now, so that an interrupted pull can resume.
 
 ### 4.3 Conflicts
 A remote change conflicts when its `prevSha256` differs from the local `syncedSha256` **and** the file also has a local change not yet pushed.
-- **Text files** (`.md`, `.canvas`, `.txt`, `.json`): try a three-way merge with `node-diff3` (pure JS). The base version is downloaded from the server, which stores old versions until GC deletes them. A clean merge is committed as normal.
+- **Text files** (`.md`, `.canvas`, `.txt`, `.json`): try a three-way merge with `node-diff3` (pure JS). The base version is the one kept on the device (§4.2). If it is missing, the device tries the server, which has it until GC deletes it, and then treats the merge as failed. A clean merge is committed as normal.
 - **Anything else, or a failed merge:** keep the local version and write the remote one as `name (conflict <device> <yyyy-mm-dd hh.mm>).ext`. Show a notice.
 - **Delete against a modify:** the modify wins and the file is restored.
 
@@ -205,6 +207,7 @@ Changes are applied through the vault API (`vault.modifyBinary`, `vault.createBi
 - No `fs`, `path`, `Buffer` or `crypto` imports from Node. A test or check script fails if the plugin, `crypto` or `protocol` sources (or the plugin bundle) import Node built-ins.
 - Hold at most one 4 MiB chunk in memory per upload slot.
 - Files being downloaded share 32 MiB, encrypted chunks included. A file that needs more is downloaded alone and holds the file plus at most 3 chunks.
+- Merge bases stay in IndexedDB. Only the one being merged is loaded, and at most about 8 MiB of new ones wait in memory to be saved.
 - Show progress for long first syncs.
 - The plugin runs only while the app is open, so sync on open and on resume.
 
