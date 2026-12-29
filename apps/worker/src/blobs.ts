@@ -9,6 +9,7 @@ export interface BlobInfo {
 
 export interface BlobBody extends BlobInfo {
   readonly body: ReadableStream;
+  arrayBuffer(): Promise<ArrayBuffer>;
 }
 
 export interface BlobPutOptions {

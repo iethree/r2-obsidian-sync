@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { ApiError, isCommitsPruned } from "./api.ts";
+import {
+  type ChunkBatch,
+  encodeChunkBatch,
+  MAX_BATCH_BYTES,
+} from "@privatesync/protocol";
+import { ApiError, isBatchUnsupported, isCommitsPruned } from "./api.ts";
 import {
   HttpApiClient,
   type HttpRequest,
@@ -50,6 +55,42 @@ test("sends chunks as octet streams", async () => {
   });
   expect(requests[0]!.headers["Content-Type"]).toBe("application/octet-stream");
   expect(requests[0]!.body).toEqual(Uint8Array.of(1, 2));
+});
+
+test("asks for a batch of chunks and decodes the binary response", async () => {
+  const other = "b".repeat(52);
+  const batch: ChunkBatch = {
+    chunks: new Map([[chunk, Uint8Array.of(1, 2)]]),
+    missing: [other],
+    leftOut: [],
+  };
+  let body = encodeChunkBatch(batch);
+  const { api, requests } = client(() => ({ status: 200, body }));
+  expect(await api.getChunks(vaultId, [chunk, other])).toEqual(batch);
+  expect(requests[0]).toMatchObject({
+    method: "POST",
+    url: `https://sync.example/v1/vaults/${vaultId}/chunks/batch`,
+    body: JSON.stringify({ ids: [chunk, other] }),
+    // The transport's timeout allows for a full response.
+    responseBytes: MAX_BATCH_BYTES,
+  });
+  body = body.slice(0, -1);
+  await expect(api.getChunks(vaultId, [chunk, other])).rejects.toMatchObject({
+    name: "ApiError",
+    code: "bad_response",
+  });
+});
+
+test("tells a Worker without the batch route from other errors", () => {
+  const unsupported = (status: number, code: string) =>
+    isBatchUnsupported(new ApiError(status, code, ""));
+  expect(unsupported(405, "method_not_allowed")).toBe(true);
+  expect(unsupported(404, "not_found")).toBe(true);
+  expect(unsupported(404, "http_error")).toBe(true);
+  expect(unsupported(404, "vault_not_found")).toBe(false);
+  expect(unsupported(401, "invalid_token")).toBe(false);
+  expect(unsupported(500, "internal")).toBe(false);
+  expect(isBatchUnsupported(new Error("offline"))).toBe(false);
 });
 
 test("maps a commit 409 to the head", async () => {

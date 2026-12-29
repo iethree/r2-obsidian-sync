@@ -18,6 +18,7 @@ export const routes = {
     `${API_PREFIX}/devices/${DeviceId.parse(deviceId)}`,
   vaults: () => `${API_PREFIX}/vaults`,
   missingChunks: (vaultId: string) => `${vault(vaultId)}/chunks/missing`,
+  chunkBatch: (vaultId: string) => `${vault(vaultId)}/chunks/batch`,
   chunk: (vaultId: string, chunkId: string) =>
     `${vault(vaultId)}/chunks/${ChunkId.parse(chunkId)}`,
   commits: (vaultId: string) => `${vault(vaultId)}/commits`,

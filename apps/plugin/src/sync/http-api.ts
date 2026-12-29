@@ -4,14 +4,17 @@
 
 import {
   ADMIN_SECRET_HEADER,
+  type ChunkBatch,
   CommitConflictResponse,
   CommitMissingChunksResponse,
+  decodeChunkBatch,
   ErrorResponse,
   type GcRequest,
   GcResponse,
   LatestCheckpointResponse,
   ListCheckpointsResponse,
   ListCommitsResponse,
+  MAX_BATCH_BYTES,
   MAX_CHECKPOINT_OBJECT_BYTES,
   MAX_CHUNK_OBJECT_BYTES,
   MissingChunksResponse,
@@ -100,6 +103,22 @@ export class HttpApiClient implements GcApiClient {
         responseBytes: MAX_CHUNK_OBJECT_BYTES,
       }),
     );
+  }
+
+  async getChunks(vaultId: string, ids: string[]): Promise<ChunkBatch> {
+    const res = await this.send(
+      "POST",
+      routes.chunkBatch(vaultId),
+      { ids },
+      { responseBytes: MAX_BATCH_BYTES },
+    );
+    const body = this.bytes(res);
+    try {
+      return decodeChunkBatch(body, ids);
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      throw new ApiError(res.status, "bad_response", why);
+    }
   }
 
   async pushCommit(

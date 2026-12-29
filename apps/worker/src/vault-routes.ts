@@ -9,9 +9,11 @@
 import {
   ADMIN_SECRET_HEADER,
   API_PREFIX,
+  ChunkBatchRequest,
   ChunkId,
   GcRequest,
   ListCommitsQuery,
+  MAX_BATCH_BYTES,
   MAX_CHECKPOINT_OBJECT_BYTES,
   MAX_CHUNK_OBJECT_BYTES,
   MAX_COMMIT_REQUEST_BYTES,
@@ -23,6 +25,7 @@ import {
   checkpointKey,
   checkpointsPrefix,
   chunkKey,
+  encodeChunkBatch,
   type CommitConflictResponse,
   type CommitMissingChunksResponse,
   type GcResponse,
@@ -57,6 +60,12 @@ const R2_CONCURRENCY = 32;
  * missing, so the client uploads them; the write-once PUT keeps what exists.
  */
 export const MAX_R2_HEADS = 990;
+
+/**
+ * Chunks of a batch read from R2 at once: as many connections as Workers lets
+ * one request have waiting for a response.
+ */
+const BATCH_R2_CONCURRENCY = 6;
 
 /** How many times a chunk PUT writes before giving up on a tombstone. */
 const MAX_CHUNK_WRITES = 3;
@@ -249,6 +258,48 @@ export const vaultRoutes: Route[] = [
     const blob = await ctx.services.bucket.get(chunkKey(ctx.vaultId, id));
     if (!blob) throw new HttpError(404, "not_found", `no chunk ${id}`);
     return blobResponse(blob);
+  }),
+
+  // Reads up to MAX_BATCH_IDS chunks in one request. Like the single GET, it
+  // asks only R2, not the registry.
+  vaultRoute("POST", "/chunks/batch", async (ctx) => {
+    const { ids } = await readJson(ctx.request, ChunkBatchRequest);
+    const chunks = new Map<string, Uint8Array>();
+    const missing: string[] = [];
+    const leftOut: string[] = [];
+    let bytes = 0;
+    let full = false;
+    await mapLimit([...new Set(ids)], BATCH_R2_CONCURRENCY, async (id) => {
+      if (full) {
+        leftOut.push(id);
+        return;
+      }
+      try {
+        const blob = await ctx.services.bucket.get(chunkKey(ctx.vaultId, id));
+        if (!blob) {
+          missing.push(id);
+          return;
+        }
+        // R2 reports the size before the body is read, so a chunk that does
+        // not fit never takes memory.
+        if (bytes + blob.size > MAX_BATCH_BYTES) {
+          full = true;
+          leftOut.push(id);
+          await blob.body.cancel();
+          return;
+        }
+        bytes += blob.size;
+        chunks.set(id, new Uint8Array(await blob.arrayBuffer()));
+      } catch (e) {
+        // One unreadable object must not fail the others. The client asks for
+        // it again, on its own if need be, and then sees the error.
+        console.error(`batch: could not read chunk ${id}`, e);
+        if (!leftOut.includes(id)) leftOut.push(id);
+      }
+    });
+    return new Response(encodeChunkBatch({ chunks, missing, leftOut }), {
+      headers: { "Content-Type": OCTET_STREAM },
+    });
   }),
 
   // --- Commits --------------------------------------------------------------

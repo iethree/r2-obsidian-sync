@@ -119,7 +119,7 @@ A decrypted commit:
     { op: "rename", from, to, prevSha256 } ] }
 ```
 - **Push:** `POST /commits {baseSeq, payload, chunks}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries. `chunks` lists, in plaintext, exactly the chunk IDs the commit references (the server sees them as R2 keys anyway). VaultDO also requires each to be stored and not being deleted by GC, in the same transaction as the append; otherwise it returns `409 missing_chunks {ids}` and the client uploads them and retries. Readers reject a commit whose list differs from its decrypted changes.
-- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. Up to 8 chunks download at once across files, while the files being downloaded take at most 32 MiB of memory together (a file that needs more is downloaded alone). Files may finish in any order, but they are applied to the vault one at a time. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done.
+- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. Up to 8 download requests run at once across files; small chunks share a request (§5.1, `chunks/batch`) and large ones get their own. Meanwhile the files being downloaded take at most 32 MiB of memory together (a file that needs more is downloaded alone). Files may finish in any order, but they are applied to the vault one at a time. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done.
 - **Checkpoints:** every N commits (for example 500), or when the client chooses, it uploads an encrypted full snapshot `{seq, files:{path→fileVersion}}` to R2. A new device downloads the latest checkpoint and replays the commits after it.
 - **Rollback detection:** the client stores the highest `seq` it has seen and warns if the server later reports a lower head.
 
@@ -158,6 +158,7 @@ Built with Wrangler, a plain-fetch router, the R2 binding `BUCKET`, the Durable 
 | `GET/POST /v1/vaults` | Vault registry: `{vaultId, encName, wrappedVK}` |
 | `POST /v1/vaults/:v/chunks/missing` | Takes a list of IDs and returns those not yet stored (deduplication before upload) |
 | `PUT/GET /v1/vaults/:v/chunks/:id` | Idempotent and write-once (R2 `onlyIf` / `If-None-Match: *`) |
+| `POST /v1/vaults/:v/chunks/batch` | Takes up to 48 IDs and returns the stored chunks, at most 2 MiB of them, in one binary response (see 5.2) |
 | `POST /v1/vaults/:v/commits`, `GET …?after=` | Commit log |
 | `PUT/GET /v1/vaults/:v/checkpoints[/latest]` | Snapshots |
 | `GET /v1/vaults/:v/ws` | Hibernating WebSocket that sends `{"head": n}` |
@@ -167,6 +168,7 @@ R2 keys: `vaults/<vaultId>/chunks/<id[0:2]>/<id>` and `vaults/<vaultId>/checkpoi
 
 ### 5.2 Other details
 - **CORS:** allow the Obsidian origins (`app://obsidian.md`, `capacitor://localhost`, `http://localhost`) for the WebSocket. `requestUrl` is not subject to CORS.
+- **Batch reads:** the `chunks/batch` response has one record per requested ID (`packages/protocol/src/chunk-batch.ts`): the chunk with its length, or that it is missing, or that the Worker left it out. It leaves a chunk out when the response would pass 2 MiB, or when R2 fails to read it; the client asks for those again. The limits follow from [those of Workers](https://developers.cloudflare.com/workers/platform/limits/), which the Free plan sets at 50 subrequests, 6 connections waiting for a response and 10 ms of CPU time per request, and 128 MB of memory per isolate. So 48 R2 reads and two Durable Object calls (token, vault) make 50, 6 reads run at once, and the response is small enough to build in memory. A Worker without the route answers 405, and the client then uses single requests until it restarts.
 - **Tests:** `bun test`. Write the DO and route logic against small interfaces: a SQL executor, a blob store, a clock. Tests run that logic with fakes (`bun:sqlite` standing in for DO SQLite, an in-memory R2). Cover auth, append-only rules, 409 on a stale `baseSeq`, chunk write-once, GC authorisation and WebSocket notification. Optionally add a smoke test through Miniflare or `wrangler dev`.
 
 ## 6. Plugin (`apps/plugin`)

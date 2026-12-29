@@ -1,5 +1,5 @@
 // An in-memory stand-in for the Worker's vault routes, following plan §5.1:
-// write-once chunks, compare-and-append commits (409 with the head on a stale
+// write-once chunks, read one at a time or in batches, compare-and-append commits (409 with the head on a stale
 // `baseSeq`, 409 `missing_chunks` if a listed chunk is not stored), paged
 // commit listing, write-once checkpoints and GC (pruning, with 410
 // `commits_pruned` for pruned ranges; chunks a commit after the request's
@@ -10,12 +10,16 @@
 import {
   ADMIN_SECRET_HEADER,
   type CheckpointInfo,
+  type ChunkBatch,
+  ChunkBatchRequest,
   ChunkId,
+  encodeChunkBatch,
   ErrorResponse,
   GcRequest,
   type GcResponse,
   ListCommitsQuery,
   type ListCommitsResponse,
+  MAX_BATCH_BYTES,
   MAX_CHUNK_OBJECT_BYTES,
   MissingChunksRequest,
   PushCommitRequest,
@@ -40,7 +44,12 @@ export interface FakeServerStats {
   missingChunks: number;
   putChunk: number;
   chunksCreated: number;
+  /** Single-chunk requests. */
   getChunk: number;
+  /** Batch requests, including any an old Worker refused. */
+  getChunks: number;
+  /** Chunks sent, by either route. */
+  chunksSent: number;
   pushCommit: number;
   conflicts: number;
   /** Pushes refused with 409 `missing_chunks`. */
@@ -55,6 +64,8 @@ export class FakeServer {
     putChunk: 0,
     chunksCreated: 0,
     getChunk: 0,
+    getChunks: 0,
+    chunksSent: 0,
     pushCommit: 0,
     conflicts: 0,
     missingChunkPushes: 0,
@@ -65,6 +76,10 @@ export class FakeServer {
     ((vaultId: string, deviceId: string) => void | Promise<void>) | undefined;
   /** Page size of `listCommits` when the client does not ask for one. */
   pageSize = 1000;
+  /** Whether the `chunks/batch` route exists. Turn it off for an old Worker. */
+  hasBatchRoute = true;
+  /** The IDs of each batch request served, in order. */
+  readonly batches: string[][] = [];
   /** What `gc` wants in its admin secret argument or header. */
   adminSecret = "admin secret";
 
@@ -102,6 +117,7 @@ export class FakeServer {
       missingChunks: async (v, ids) => this.missingChunks(v, ids),
       putChunk: async (v, id, body) => this.putChunk(v, id, body),
       getChunk: async (v, id) => this.getChunk(v, id),
+      getChunks: async (v, ids) => this.getChunks(v, ids),
       pushCommit: (v, req) => this.pushCommit(v, deviceId, req),
       listCommits: async (v, after, limit) => this.listCommits(v, after, limit),
       latestCheckpoint: async (v) => this.latestCheckpoint(v),
@@ -142,7 +158,45 @@ export class FakeServer {
     this.stats.getChunk++;
     const chunk = this.vault(vaultId).chunks.get(validate(ChunkId, id));
     if (!chunk) throw new ApiError(404, "not_found", "no such chunk");
+    this.stats.chunksSent++;
     return chunk.slice();
+  }
+
+  getChunks(vaultId: string, ids: string[]): ChunkBatch {
+    this.stats.getChunks++;
+    if (!this.hasBatchRoute) {
+      throw new ApiError(405, "method_not_allowed", "POST is not allowed here");
+    }
+    const req = validate(ChunkBatchRequest, { ids });
+    this.batches.push(req.ids);
+    const stored = this.vault(vaultId).chunks;
+    const batch: ChunkBatch = { chunks: new Map(), missing: [], leftOut: [] };
+    let bytes = 0;
+    let full = false;
+    for (const id of new Set(req.ids)) {
+      const chunk = stored.get(id);
+      if (full) batch.leftOut.push(id);
+      else if (!chunk) batch.missing.push(id);
+      else if (bytes + chunk.length > MAX_BATCH_BYTES) {
+        full = true;
+        batch.leftOut.push(id);
+      } else {
+        bytes += chunk.length;
+        batch.chunks.set(id, chunk.slice());
+      }
+    }
+    this.stats.chunksSent += batch.chunks.size;
+    return batch;
+  }
+
+  /** Replaces a stored chunk's bytes, as a broken disk might. */
+  corruptChunk(vaultId: string, id: string, bytes: Uint8Array): void {
+    this.vault(vaultId).chunks.set(id, bytes);
+  }
+
+  /** Deletes a stored chunk behind the devices' back. */
+  loseChunk(vaultId: string, id: string): void {
+    this.vault(vaultId).chunks.delete(id);
   }
 
   async pushCommit(
@@ -327,6 +381,11 @@ export class FakeServer {
     if (route === "POST chunks/missing") {
       const { ids } = validate(MissingChunksRequest, body());
       return json(200, { missing: this.missingChunks(vaultId, ids) });
+    }
+    if (route === "POST chunks/batch") {
+      const { ids } = body() as { ids: string[] };
+      const batch = this.getChunks(vaultId, ids);
+      return { status: 200, body: encodeChunkBatch(batch) };
     }
     let p = rest.match(/^chunks\/([^/]+)$/);
     if (p && req.method === "PUT") {

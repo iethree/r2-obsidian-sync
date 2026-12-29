@@ -109,11 +109,11 @@ describe("round trips", () => {
 
     await a.vault.rename("old.md", "folder/new.md");
     await a.sync();
-    const downloads = server.stats.getChunk;
+    const downloads = server.stats.chunksSent;
     await b.sync();
 
     expect(b.vault.snapshot()).toEqual({ "folder/new.md": "content" });
-    expect(server.stats.getChunk).toBe(downloads);
+    expect(server.stats.chunksSent).toBe(downloads);
     expect(commitsOnServer()[1]!.changes).toEqual([
       expect.objectContaining({
         op: "rename",

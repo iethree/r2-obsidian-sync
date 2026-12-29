@@ -1,6 +1,8 @@
 // Downloading several files at once during a pull (card #33): one limit on
 // requests and one on memory across all files, files finishing in any order,
-// and failures and stops partway.
+// and failures and stops partway. The server here is a Worker without the
+// batch route, so every chunk is a request of its own. See
+// batch-download.test.ts for batches.
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
@@ -14,7 +16,7 @@ import type { ApiClient } from "./api.ts";
 import { downloadBytes } from "./assemble.ts";
 import { sha256Hex } from "./codec.ts";
 import { conflictCopyPath, keepBothResolver } from "./conflict.ts";
-import { HttpApiClient } from "./http-api.ts";
+import { HttpApiClient, type HttpRequest } from "./http-api.ts";
 import { MemoryIndexStore } from "./index-store.ts";
 import { ProgressMeter } from "./progress.ts";
 import { TestDevice, type TestDeviceOptions } from "./testing/device.ts";
@@ -32,6 +34,7 @@ beforeEach(() => {
   keys = deriveVaultSubkeys(generateVaultKey());
   clock = new ManualClock();
   server = new FakeServer(clock);
+  server.hasBatchRoute = false;
 });
 
 function device(
@@ -265,12 +268,12 @@ describe("a failure partway", () => {
     const http = server.transport();
     let hang = true;
     const transport = requestUrlTransport(
-      (async (req: { url: string; method: string; headers: never }) => {
+      (async (req: HttpRequest) => {
         if (hang && req.url.includes("/chunks/")) {
           hang = false;
           await new Promise(() => {});
         }
-        const { status, body } = await http({ ...req, method: "GET" });
+        const { status, body } = await http(req);
         return { status, arrayBuffer: body.slice().buffer };
       }) as never,
       { clock },

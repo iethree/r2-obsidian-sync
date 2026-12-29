@@ -6,6 +6,7 @@
 
 import { z } from "zod";
 import {
+  MAX_BATCH_IDS,
   MAX_COMMITS_PER_PAGE,
   MAX_IDS_PER_REQUEST,
   WS_PROTOCOL,
@@ -283,6 +284,20 @@ export type MissingChunksResponse = z.infer<typeof MissingChunksResponse>;
  */
 export const PutChunkResponse = z.object({ created: z.boolean() });
 export type PutChunkResponse = z.infer<typeof PutChunkResponse>;
+
+/**
+ * POST /v1/vaults/:v/chunks/batch reads several chunks at once. Repeated IDs
+ * count once. The response is binary (`encodeChunkBatch`): for each ID the
+ * chunk, or that it is not stored, or that the Worker left it out because the
+ * response would have passed `MAX_BATCH_BYTES` or the chunk could not be read
+ * just now. Ask for those again.
+ *
+ * A Worker from before this route answers 405.
+ */
+export const ChunkBatchRequest = z.object({
+  ids: z.array(ChunkId).min(1).max(MAX_BATCH_IDS),
+});
+export type ChunkBatchRequest = z.infer<typeof ChunkBatchRequest>;
 
 // --- Commits ----------------------------------------------------------------
 

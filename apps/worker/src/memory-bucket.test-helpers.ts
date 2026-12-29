@@ -21,6 +21,10 @@ export class MemoryBucket implements BlobStore {
   readonly deletedKeys: string[] = [];
   /** Every key passed to `head`, in order. */
   readonly headKeys: string[] = [];
+  /** Every key passed to `get`, in order. */
+  readonly getKeys: string[] = [];
+  /** Runs before each `get` reads, so a test can delay or fail it. */
+  beforeGet: ((key: string) => Promise<void>) | undefined;
   /**
    * Runs after each `put` returns, before its caller resumes, so a test can
    * slip another request in between.
@@ -40,9 +44,16 @@ export class MemoryBucket implements BlobStore {
   }
 
   async get(key: string): Promise<BlobBody | null> {
+    this.getKeys.push(key);
+    await this.beforeGet?.(key);
     const object = this.objects.get(key);
     if (!object) return null;
-    return { ...info(object), body: new Blob([object.bytes]).stream() };
+    const { body } = new Response(object.bytes);
+    return {
+      ...info(object),
+      body: body!,
+      arrayBuffer: () => new Response(body).arrayBuffer(),
+    };
   }
 
   async put(

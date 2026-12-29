@@ -18,6 +18,7 @@ import {
   type Commit,
   commitChunks,
   FORMAT_VERSION,
+  MAX_BATCH_IDS,
   MAX_IDS_PER_REQUEST,
 } from "@privatesync/protocol";
 import { type ApiClient, isCommitsPruned } from "./api.ts";
@@ -80,7 +81,7 @@ export interface SyncEngineOptions {
   debounce?: Partial<DebounceOptions>;
   /** Chunk uploads in flight at once. Default 3. */
   concurrency?: number;
-  /** Chunk downloads in flight at once, across all files. Default 8. */
+  /** Download requests in flight at once, across all files. Default 8. */
   downloadConcurrency?: number;
   /**
    * Most memory the files being downloaded may take together, encrypted
@@ -171,10 +172,10 @@ const SAVE_EVERY_FILES = 32;
 const SAVE_EVERY_BYTES = 8 * 1024 * 1024;
 
 /**
- * Files a pull works on at once, per download slot. More than one, so the
- * slots stay busy while downloaded files wait for their turn to be written.
+ * Files a pull works on at once, per download slot: enough small ones to fill
+ * a batch request in every slot. `maxDownloadBytes` bounds their memory.
  */
-const FILES_PER_DOWNLOAD_SLOT = 2;
+const FILES_PER_DOWNLOAD_SLOT = MAX_BATCH_IDS;
 
 /**
  * How many files a step of `fillBases` reads. Pushes and pulls wait for a step
@@ -917,6 +918,8 @@ export class SyncEngine {
     const files = FILES_PER_DOWNLOAD_SLOT * this.o.downloadConcurrency;
     try {
       await mapLimit(puts, files, async (put) => {
+        // Lets the file join a batch request that is still being filled.
+        const settled = this.chunks.expect();
         try {
           if (signal.aborted) throw signal.reason;
           try {
@@ -924,12 +927,19 @@ export class SyncEngine {
           } catch (e) {
             if (!(e instanceof ContentNeeded)) throw e;
           }
-          await memory.run(downloadBytes(put.version), async () =>
-            apply(put, await this.download(put.version, signal)),
-          );
+          const done = memory.run(downloadBytes(put.version), async () => {
+            const data = this.download(put.version, signal);
+            settled();
+            return apply(put, await data);
+          });
+          // No batch waits for a file that itself waits for memory.
+          if (memory.blocked) settled();
+          await done;
         } catch (e) {
           stop.abort(e);
           throw e;
+        } finally {
+          settled();
         }
       });
     } finally {

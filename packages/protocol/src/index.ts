@@ -9,4 +9,5 @@ export * from "./base64url.ts";
 export * from "./primitives.ts";
 export * from "./objects.ts";
 export * from "./api.ts";
+export * from "./chunk-batch.ts";
 export * from "./paths.ts";

@@ -3,6 +3,7 @@
 
 import type {
   CheckpointInfo,
+  ChunkBatch,
   GcRequest,
   GcResponse,
   ListCommitsResponse,
@@ -31,6 +32,12 @@ export interface ApiClient {
   ): Promise<PutChunkResponse>;
   /** `GET /v1/vaults/:v/chunks/:id`. */
   getChunk(vaultId: string, id: string): Promise<Uint8Array>;
+  /**
+   * `POST /v1/vaults/:v/chunks/batch`. At most `MAX_BATCH_IDS` different IDs.
+   * Every ID is in exactly one part of the result. Rejects with an error for
+   * which {@link isBatchUnsupported} is true if the Worker is too old.
+   */
+  getChunks(vaultId: string, ids: string[]): Promise<ChunkBatch>;
   /**
    * `POST /v1/vaults/:v/commits`. Accepted only if `baseSeq` is the head and
    * every chunk in `chunks` is stored.
@@ -97,4 +104,15 @@ export function isCommitsPruned(e: unknown): boolean {
   return (
     e instanceof ApiError && e.status === 410 && e.code === "commits_pruned"
   );
+}
+
+/**
+ * True if `e` means that the Worker does not have the `chunks/batch` route
+ * yet. It answers 405, since `chunks/:id` matches the path. A 404 other than
+ * for an unknown vault can only come from routing too: the route itself never
+ * answers 404 for a chunk.
+ */
+export function isBatchUnsupported(e: unknown): boolean {
+  if (!(e instanceof ApiError)) return false;
+  return e.status === 405 || (e.status === 404 && e.code !== "vault_not_found");
 }

@@ -261,6 +261,86 @@ describe("two devices", () => {
     expect(a.vault.snapshot()).toEqual({ "note.md": merged });
   });
 
+  test("many notes arrive in batches; a lost chunk fails only its note (card #34)", async () => {
+    const first = await createAccount(worker, PASSPHRASE);
+    const vault = await createVault(first, VAULT_NAME);
+    const a = await Device.create({ worker, account: first, vault, clock });
+    for (let i = 0; i < 200; i++) await a.write(`n/${i}.md`, `note ${i}`);
+    await a.vault.write("photo.png", new Uint8Array(300 * 1024).fill(7));
+    await a.sync();
+
+    // Answers take a moment, as over a network.
+    const wrapTransport = (inner: HttpTransport): HttpTransport => {
+      return async (req) => {
+        await new Promise((r) => setTimeout(r, 10));
+        return inner(req);
+      };
+    };
+    const b = await addDevice(first, { wrapTransport });
+    const lost = chunkKey(
+      vault.vaultId,
+      a.engine.record("n/77.md")!.syncedChunks[0]!,
+    );
+    const object = worker.bucket.objects.get(lost)!;
+    worker.bucket.objects.delete(lost);
+    for (let i = 0; i < 2; i++) {
+      await expect(b.engine.pull()).rejects.toMatchObject({
+        status: 404,
+        code: "not_found",
+      });
+    }
+    const { "n/77.md": _, ...rest } = a.vault.snapshot();
+    expect(b.vault.snapshot()).toEqual(rest);
+    worker.bucket.objects.set(lost, object);
+    await b.sync();
+    expect(b.vault.snapshot()).toEqual(a.vault.snapshot());
+
+    const chunkRequests = requestsBy(b, (p) => p.includes("/chunks/"));
+    const batch = `POST ${routes.chunkBatch(vault.vaultId)} 200`;
+    expect(chunkRequests).toContain(batch);
+    expect(chunkRequests.length).toBeLessThan(25);
+    // The photo is too big to share a request.
+    const photo = a.engine.record("photo.png")!.syncedChunks[0]!;
+    expect(chunkRequests).toContain(
+      `GET ${routes.chunk(vault.vaultId, photo)} 200`,
+    );
+    // An unknown vault does not look like a Worker without the route.
+    await expect(
+      b.api.getChunks("vault_unknown", ["a".repeat(52)]),
+    ).rejects.toMatchObject({ status: 404, code: "vault_not_found" });
+  });
+
+  test("a new plugin syncs with a Worker that has no batch route", async () => {
+    const first = await createAccount(worker, PASSPHRASE);
+    const vault = await createVault(first, VAULT_NAME);
+    const a = await Device.create({ worker, account: first, vault, clock });
+    for (let i = 0; i < 60; i++) await a.write(`n/${i}.md`, `note ${i}`);
+    await a.sync();
+    let refused = 0;
+    const b = await addDevice(first, {
+      wrapTransport: (inner) => async (req) => {
+        await new Promise((r) => setTimeout(r, 5));
+        if (!req.url.endsWith("/chunks/batch")) return inner(req);
+        // The old router: `chunks/:id` has GET and PUT, but no POST. Asking
+        // the real one for a method it lacks gives the same answer.
+        refused++;
+        return inner({ ...req, method: "DELETE" });
+      },
+    });
+    await b.sync();
+    expect(b.vault.snapshot()).toEqual(a.vault.snapshot());
+    expect(refused).toBeGreaterThan(0);
+    expect(requestsBy(b, (p) => p.endsWith("/batch"))).toEqual(
+      Array(refused).fill(`DELETE ${routes.chunkBatch(vault.vaultId)} 405`),
+    );
+    const before = refused;
+    for (let i = 0; i < 20; i++) await a.write(`m/${i}.md`, `more ${i}`);
+    await a.sync();
+    await b.sync();
+    expect(b.vault.snapshot()).toEqual(a.vault.snapshot());
+    expect(refused).toBe(before);
+  });
+
   test("a save during a download is kept, not overwritten (card #24)", async () => {
     const first = await createAccount(worker, PASSPHRASE);
     const vault = await createVault(first, VAULT_NAME);

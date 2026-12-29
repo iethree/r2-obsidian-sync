@@ -179,6 +179,19 @@ bun run dev                      # wrangler dev, on http://localhost:8787
 `wrangler dev` keeps local R2 and Durable Object data in `.wrangler/`. Both
 `.dev.vars` and `.wrangler/` are git-ignored.
 
+## Requests
+
+The Workers Free plan allows
+[100,000 requests a day](https://developers.cloudflare.com/workers/platform/limits/).
+When a device pulls, small files share requests: up to 48 files or 2 MiB in
+each, so 300 notes take about 8 requests. Chunks over about 230 KB take one
+request each. Every chunk is one R2 read (a Class B operation) either way.
+
+This needs the plugin and the Worker to both be up to date. An older plugin
+works with a newer Worker, and a newer plugin with an older Worker, with one
+request per chunk. After you update the Worker, restart Obsidian so that the
+plugin notices.
+
 ## Storage growth and cleanup
 
 By default the plugin keeps every version of every file, so the bucket only

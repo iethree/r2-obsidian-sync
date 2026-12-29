@@ -30,6 +30,21 @@ export const MAX_COMMIT_REQUEST_BYTES = 1024 * 1024;
 /** Most chunk IDs in one `chunks/missing` request or one `gc` request. */
 export const MAX_IDS_PER_REQUEST = 1000;
 
+/**
+ * Most chunk IDs in one `chunks/batch` request. The Workers Free plan allows
+ * 50 subrequests per request. The route makes one R2 read per ID and two
+ * Durable Object calls (the token and the vault), so 48 fits even if all of
+ * them count.
+ */
+export const MAX_BATCH_IDS = 48;
+
+/**
+ * Most chunk bytes in one `chunks/batch` response (2 MiB). The Worker holds
+ * the response in memory, and its 128 MB are shared by all the requests it is
+ * serving. A chunk that is larger itself is only served by `GET chunks/:id`.
+ */
+export const MAX_BATCH_BYTES = 2 * 1024 * 1024;
+
 /** Most commits one `GET commits` response returns. */
 export const MAX_COMMITS_PER_PAGE = 1000;
 

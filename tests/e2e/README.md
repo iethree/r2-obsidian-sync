@@ -46,6 +46,10 @@ are imported by relative path, because neither app's package exports them.
 - Edits on both devices converge, including a push with a stale `baseSeq` that
   VaultDO rejects with 409. The server holds only ciphertext.
 - A text conflict merges (three-way merge) on both devices.
+- 200 notes arrive in a few batch requests, and a larger file in its own. A
+  chunk lost from R2 fails only its note. With a Worker that has no batch
+  route (its 405 comes from the real router), the plugin stops trying it and
+  goes on with single requests.
 - A binary conflict leaves a conflict copy on both devices.
 - Rename chains travel as one rename (plus a put for an edit), in both
   directions; a rename chain carries the other device's edit of the old path.

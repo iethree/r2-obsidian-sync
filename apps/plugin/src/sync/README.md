@@ -18,7 +18,7 @@ and a fake server.
 | `queue.ts`        | `ChangeQueue`: the debounce (2 s quiet, 30 s max wait)                               |
 | `codec.ts`        | Sealing and opening commits and checkpoints; SHA-256                                 |
 | `assemble.ts`     | Downloading a file's chunks into one buffer, and the memory that takes               |
-| `chunk-source.ts` | `ChunkSource`: every chunk download goes through it; one limit for all files         |
+| `chunk-source.ts` | `ChunkSource`: every chunk download goes through it; batches, and one request limit  |
 | `conflict.ts`     | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
 | `merge.ts`        | `mergeResolver`: the default, a three-way merge for text files                       |
 | `merge-bases.ts`  | `MergeBases`: last synced content of text files, kept on the device for merges       |
@@ -90,16 +90,41 @@ a file that ends up deleted.
 **Parallel downloads.** The puts download several files at once
 (`applyPuts`), within two limits that all files share:
 
-- **Requests:** 8 chunk downloads in flight (`downloadConcurrency`), at most 3
-  of them for one file. Uploads keep their own limit of 3 (`concurrency`).
+- **Requests:** 8 download requests in flight (`downloadConcurrency`), at most
+  3 of them for one file. Uploads keep their own limit of 3 (`concurrency`).
 - **Memory:** 32 MiB (`maxDownloadBytes`), the size of a push batch. A file
   counts as its own size plus its encrypted chunks in flight
-  (`downloadBytes`), from before its first request until it is written. A
+  (`downloadBytes`), batch responses included, from before its first request until it is written. A
   file that needs more than the limit is downloaded alone, and so takes the
   file plus 3 chunks, as in plan §6.6. In practice, notes reach 8 requests
   and large attachments fewer. Settling a conflict adds the local file and
   the merge base (text up to 2 MiB), for one file at a time. Text waiting to
   be stored as a merge base adds up to about 8 MiB; then the index is saved.
+
+**Batches.** `ApiChunkSource` decides how chunks map to requests. Chunks of up
+to 256 KiB encrypted share a `POST chunks/batch` request, up to 48 chunks or
+2 MiB. Larger ones, and a chunk with nothing to share a request with, use
+`GET chunks/:id`. There is no timer:
+
+- A request starts as soon as there is a slot, with every small chunk waiting
+  at that point, up to the limits. So one note takes one request, at once.
+- A batch that is not full waits only while more files are about to ask for
+  their chunk (`ChunkSource.expect`: files being decided, which is local work)
+  and another request for small chunks is in flight. It goes when either ends.
+  Files waiting for memory do not count, so a batch never waits for memory
+  that its own files hold.
+
+The Worker reports each chunk it does not have, and that fails only its file,
+with the 404 a single request gives. Chunks it left out are asked for again,
+one by one if a whole batch was left out. Every chunk is decrypted and checked
+against its ID by the file that asked for it, so a corrupt one also fails only
+that file. A malformed response fails every file in the batch, as a network
+error does. A Worker without the route answers 405 (or 404, but not
+`vault_not_found`); the chunks are then requested one at a time, and so are
+all others until the engine is opened again.
+
+With a simulated 10 ms per request, 300 notes take 8 requests and about 30 ms,
+against 300 requests and about 440 ms with one each.
 
 Files finish in any order, but they are applied one at a time: the decision,
 conflict handling, the guarded write and the index save. So two files cannot

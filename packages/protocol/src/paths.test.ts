@@ -22,6 +22,7 @@ describe("routes", () => {
     expect(routes.vaults()).toBe("/v1/vaults");
     const v = `/v1/vaults/${vaultId}`;
     expect(routes.missingChunks(vaultId)).toBe(`${v}/chunks/missing`);
+    expect(routes.chunkBatch(vaultId)).toBe(`${v}/chunks/batch`);
     expect(routes.chunk(vaultId, chunkA)).toBe(`${v}/chunks/${chunkA}`);
     expect(routes.commits(vaultId)).toBe(`${v}/commits`);
     expect(routes.checkpoints(vaultId)).toBe(`${v}/checkpoints`);

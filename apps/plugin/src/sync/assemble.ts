@@ -6,10 +6,10 @@
 import {
   CHUNK_SIZE,
   decryptChunk,
-  ENVELOPE_OVERHEAD,
   type VaultSubkeys,
 } from "@privatesync/crypto";
-import type { ChunkSource } from "./chunk-source.ts";
+import { BATCH_CHUNK_OVERHEAD } from "@privatesync/protocol";
+import { type ChunkSource, maxEnvelopeBytes } from "./chunk-source.ts";
 import { IntegrityError } from "./errors.ts";
 import { mapLimit } from "./util.ts";
 
@@ -30,8 +30,7 @@ export interface DownloadContext {
 
 /**
  * The most memory downloading a version takes: the assembled file, plus the
- * encrypted chunks in flight. Padding makes a chunk at most an eighth larger
- * (plan §3.5). Decrypting is synchronous, so all downloads together hold only
+ * encrypted chunks in flight, as a batch response holds them. Decrypting is synchronous, so all downloads together hold only
  * one decrypted chunk on top of this.
  */
 export function downloadBytes(version: {
@@ -40,12 +39,9 @@ export function downloadBytes(version: {
 }): number {
   const slots = Math.min(version.chunks.length, CHUNKS_PER_FILE);
   const plaintext = Math.min(version.size, slots * CHUNK_SIZE);
-  const envelopes = Math.ceil(plaintext * 1.125) + slots * CHUNK_FRAMING;
-  return version.size + envelopes;
+  const envelopes = maxEnvelopeBytes(plaintext, slots);
+  return version.size + envelopes + slots * BATCH_CHUNK_OVERHEAD;
 }
-
-/** The envelope's header and tag, and the padding marker. */
-const CHUNK_FRAMING = ENVELOPE_OVERHEAD + 1;
 
 /**
  * Fetches, decrypts and joins `chunks` into `size` bytes. Every chunk but the
@@ -70,13 +66,9 @@ export async function downloadChunks(
   const out = new Uint8Array(size);
   const { keys, vaultId, signal } = ctx;
   await mapLimit(chunks, CHUNKS_PER_FILE, async (id, i) => {
-    const part = decryptChunk(
-      keys,
-      vaultId,
-      id,
-      await ctx.chunks.get(id, signal),
-    );
     const expected = i < n - 1 ? CHUNK_SIZE : size - (n - 1) * CHUNK_SIZE;
+    const envelope = await ctx.chunks.get({ id, size: expected }, signal);
+    const part = decryptChunk(keys, vaultId, id, envelope);
     if (part.length !== expected) {
       throw new IntegrityError(
         `chunk ${i} is ${part.length} bytes, expected ${expected}`,

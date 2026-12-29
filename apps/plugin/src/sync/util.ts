@@ -45,6 +45,11 @@ export class Limiter {
 
   constructor(private readonly capacity: number) {}
 
+  /** Whether a task is waiting. Right after `run`, that includes its task. */
+  get blocked(): boolean {
+    return this.waiting.length > 0;
+  }
+
   async run<T>(amount: number, task: () => Promise<T>): Promise<T> {
     await new Promise<void>((start) => {
       this.waiting.push({ amount, start });

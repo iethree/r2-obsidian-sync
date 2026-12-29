@@ -110,6 +110,16 @@ export class ProgressMeter {
         });
         return data;
       },
+      getChunks: async (vaultId, ids) => {
+        const batch = await inner.getChunks(vaultId, ids);
+        this.bump(() => {
+          for (const data of batch.chunks.values()) {
+            this.s.chunksDownloaded++;
+            this.s.bytesDownloaded += data.length;
+          }
+        });
+        return batch;
+      },
     });
   }
 

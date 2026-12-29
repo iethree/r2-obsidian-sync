@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   ADMIN_SECRET_HEADER,
   CommitConflictResponse,
@@ -8,6 +8,8 @@ import {
   LatestCheckpointResponse,
   ListCheckpointsResponse,
   ListCommitsResponse,
+  MAX_BATCH_BYTES,
+  MAX_BATCH_IDS,
   MAX_CHUNK_OBJECT_BYTES,
   MAX_COMMIT_REQUEST_BYTES,
   MissingChunksResponse,
@@ -17,6 +19,7 @@ import {
   WS_PROTOCOL,
   checkpointKey,
   chunkKey,
+  decodeChunkBatch,
   routes,
   wsProtocols,
 } from "@privatesync/protocol";
@@ -158,6 +161,7 @@ async function putCheckpoint(seq: number, bytes = `checkpoint ${seq}`) {
 
 const vaultRoutes: [string, string][] = [
   ["POST", routes.missingChunks(VAULT)],
+  ["POST", routes.chunkBatch(VAULT)],
   ["PUT", routes.chunk(VAULT, CHUNK_A)],
   ["GET", routes.chunk(VAULT, CHUNK_A)],
   ["POST", routes.commits(VAULT)],
@@ -484,6 +488,127 @@ describe("chunks", () => {
     });
     const get = await call("GET", routes.chunk(VAULT, CHUNK_A));
     expect(await get.text()).toBe("first");
+  });
+
+  describe("in a batch", () => {
+    const decoder = new TextDecoder();
+
+    async function batch(ids: string[], vault = VAULT) {
+      const response = await call("POST", routes.chunkBatch(vault), {
+        json: { ids },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe(
+        "application/octet-stream",
+      );
+      return decodeChunkBatch(
+        new Uint8Array(await response.arrayBuffer()),
+        ids,
+      );
+    }
+
+    /** Stores `n` chunks of `size` bytes and returns their IDs. */
+    async function store(n: number, size: number) {
+      const ids = Array.from({ length: n }, (_, i) => chunkIdOf(i));
+      for (const id of ids) {
+        const bytes = new Uint8Array(size);
+        await call("PUT", routes.chunk(VAULT, id), { bytes });
+      }
+      return ids;
+    }
+
+    test("returns the stored ones and names the missing ones", async () => {
+      await putChunk(CHUNK_A, "first");
+      await putChunk(CHUNK_C, "third");
+      const { chunks, missing, leftOut } = await batch([
+        CHUNK_A,
+        CHUNK_B,
+        CHUNK_C,
+      ]);
+      expect(
+        [...chunks].map(([id, data]) => [id, decoder.decode(data)]).sort(),
+      ).toEqual([
+        [CHUNK_A, "first"],
+        [CHUNK_C, "third"],
+      ]);
+      expect(missing).toEqual([CHUNK_B]);
+      expect(leftOut).toEqual([]);
+    });
+
+    test("reads a repeated ID once, and only from its own vault", async () => {
+      await putChunk(CHUNK_A, "a");
+      expect((await batch([CHUNK_A, CHUNK_A])).chunks.size).toBe(1);
+      expect(services.bucket.getKeys).toEqual([chunkKey(VAULT, CHUNK_A)]);
+      await services.account.createVault(vaultRecord(OTHER_VAULT), deviceId);
+      expect((await batch([CHUNK_A], OTHER_VAULT)).missing).toEqual([CHUNK_A]);
+    });
+
+    test("makes at most 6 R2 reads at once, one per ID", async () => {
+      const ids = await store(MAX_BATCH_IDS, 10);
+      let reading = 0;
+      let most = 0;
+      services.bucket.beforeGet = async () => {
+        most = Math.max(most, ++reading);
+        await new Promise((r) => setTimeout(r, 0));
+        reading--;
+      };
+      expect((await batch(ids)).chunks.size).toBe(MAX_BATCH_IDS);
+      expect(most).toBe(6);
+      expect(services.bucket.getKeys).toHaveLength(MAX_BATCH_IDS);
+      expect(services.bucket.headKeys).toEqual([]);
+    });
+
+    test("stops before the byte limit and names what it left out", async () => {
+      const ids = await store(20, MAX_BATCH_BYTES / 4);
+      const first = await batch(ids);
+      expect(first.chunks.size).toBe(4);
+      expect(first.leftOut).toHaveLength(16);
+      expect(first.missing).toEqual([]);
+      // It gave up soon after the limit instead of reading every ID.
+      expect(services.bucket.getKeys.length).toBeLessThanOrEqual(10);
+      // Asking for the rest again gets there.
+      const second = await batch(first.leftOut);
+      expect(second.chunks.size).toBe(4);
+    });
+
+    test("leaves out a chunk that is over the limit on its own", async () => {
+      await store(1, MAX_BATCH_BYTES + 1);
+      const { chunks, leftOut } = await batch([chunkIdOf(0)]);
+      expect(chunks.size).toBe(0);
+      expect(leftOut).toEqual([chunkIdOf(0)]);
+    });
+
+    test("an R2 read that fails leaves out that chunk only", async () => {
+      await putChunk(CHUNK_A);
+      await putChunk(CHUNK_B);
+      services.bucket.beforeGet = async (key) => {
+        if (key === chunkKey(VAULT, CHUNK_A)) throw new Error("R2 is down");
+      };
+      const log = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { chunks, missing, leftOut } = await batch([CHUNK_A, CHUNK_B]);
+        expect([...chunks.keys()]).toEqual([CHUNK_B]);
+        expect(missing).toEqual([]);
+        expect(leftOut).toEqual([CHUNK_A]);
+        expect(log).toHaveBeenCalledTimes(1);
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    test("bad requests are rejected", async () => {
+      const tooMany = Array.from({ length: MAX_BATCH_IDS + 1 }, (_, i) =>
+        chunkIdOf(i),
+      );
+      for (const ids of [[], ["nope"], tooMany, undefined]) {
+        await expectError(
+          await call("POST", routes.chunkBatch(VAULT), { json: { ids } }),
+          400,
+          "invalid_request",
+        );
+      }
+      expect(services.bucket.getKeys).toEqual([]);
+    });
   });
 
   test("are kept per vault", async () => {

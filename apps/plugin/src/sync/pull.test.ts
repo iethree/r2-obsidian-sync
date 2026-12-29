@@ -78,9 +78,9 @@ async function commits(a: TestDevice, ...steps: (() => Promise<void>)[]) {
 
 /** Runs `task` and returns how many chunks were downloaded meanwhile. */
 async function downloads(task: () => Promise<unknown>): Promise<number> {
-  const before = server.stats.getChunk;
+  const before = server.stats.chunksSent;
   await task();
-  return server.stats.getChunk - before;
+  return server.stats.chunksSent - before;
 }
 
 /** An API whose chunk downloads fail while `allowed` is 0. */
@@ -93,6 +93,15 @@ function limitedApi(deviceId: string) {
       if (limit.allowed <= 0) throw new Error("offline");
       limit.allowed--;
       return inner.getChunk(v, id);
+    },
+    // Leaves out what is over the limit. The engine then asks for it alone.
+    getChunks: async (v, ids) => {
+      const served = ids.slice(0, limit.allowed);
+      if (served.length === 0) throw new Error("offline");
+      limit.allowed -= served.length;
+      const batch = await inner.getChunks(v, served);
+      batch.leftOut.push(...ids.slice(served.length));
+      return batch;
     },
   };
   return { api, limit };
