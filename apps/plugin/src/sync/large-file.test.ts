@@ -14,6 +14,7 @@ import {
 } from "@privatesync/crypto";
 import type { ApiClient } from "./api.ts";
 import { downloadChunks } from "./assemble.ts";
+import { ApiChunkSource } from "./chunk-source.ts";
 import { sha256Hex } from "./codec.ts";
 import { SyncEngine } from "./engine.ts";
 import { IntegrityError } from "./errors.ts";
@@ -140,7 +141,6 @@ describe("a large attachment", () => {
       api: down.api,
       index: new MemoryIndexStore(),
       clock,
-      concurrency: 3,
     });
     const pulled = b.pull();
     await down.full;
@@ -165,10 +165,9 @@ describe("downloadChunks", () => {
     return ids;
   }
   const ctx = () => ({
-    api: server.client("device-A0000"),
+    chunks: new ApiChunkSource(server.client("device-A0000"), vaultId, 8),
     keys,
     vaultId,
-    concurrency: 3,
   });
 
   test("joins chunks in order, and an empty file has none", async () => {

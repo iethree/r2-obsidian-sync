@@ -1,7 +1,8 @@
 /**
  * Maps `items` through `fn` with at most `limit` calls in flight, keeping the
- * order of the results. Stops starting new calls after the first failure and
- * rejects with it.
+ * order of the results. After the first failure it starts no new calls, waits
+ * for those in flight, then rejects with that failure. So nothing still runs
+ * once it settles.
  */
 export async function mapLimit<T, R>(
   items: readonly T[],
@@ -10,15 +11,14 @@ export async function mapLimit<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
-  let failed = false;
+  let failure: { error: unknown } | null = null;
   const worker = async () => {
-    while (!failed && next < items.length) {
+    while (!failure && next < items.length) {
       const i = next++;
       try {
         results[i] = await fn(items[i]!, i);
       } catch (e) {
-        failed = true;
-        throw e;
+        failure ??= { error: e };
       }
     }
   };
@@ -27,7 +27,45 @@ export async function mapLimit<T, R>(
     worker,
   );
   await Promise.all(workers);
+  // Widened: TypeScript does not see the workers assign it.
+  const failed = failure as { error: unknown } | null;
+  if (failed) throw failed.error;
   return results;
+}
+
+/**
+ * Runs tasks that share a capacity: request slots, or bytes of memory. A
+ * task waits until its amount fits. One that needs more than the whole
+ * capacity runs alone. Tasks start in the order they asked, so a big one is
+ * not overtaken forever by small ones.
+ */
+export class Limiter {
+  private used = 0;
+  private readonly waiting: { amount: number; start: () => void }[] = [];
+
+  constructor(private readonly capacity: number) {}
+
+  async run<T>(amount: number, task: () => Promise<T>): Promise<T> {
+    await new Promise<void>((start) => {
+      this.waiting.push({ amount, start });
+      this.startWaiting();
+    });
+    try {
+      return await task();
+    } finally {
+      this.used -= amount;
+      this.startWaiting();
+    }
+  }
+
+  private startWaiting(): void {
+    for (let next = this.waiting[0]; next; next = this.waiting[0]) {
+      if (this.used > 0 && this.used + next.amount > this.capacity) return;
+      this.waiting.shift();
+      this.used += next.amount;
+      next.start();
+    }
+  }
 }
 
 /** Runs async tasks one at a time, in the order they were queued. */

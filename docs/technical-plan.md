@@ -118,7 +118,7 @@ A decrypted commit:
     { op: "rename", from, to, prevSha256 } ] }
 ```
 - **Push:** `POST /commits {baseSeq, payload, chunks}`. VaultDO accepts it only if `baseSeq == head`, then assigns `seq = head+1`. Otherwise it returns `409 {head}`: the client pulls, rebases and retries. `chunks` lists, in plaintext, exactly the chunk IDs the commit references (the server sees them as R2 keys anyway). VaultDO also requires each to be stored and not being deleted by GC, in the same transaction as the append; otherwise it returns `409 missing_chunks {ids}` and the client uploads them and retries. Readers reject a commit whose list differs from its decrypted changes.
-- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done.
+- **Pull:** `GET /commits?after=seq`. The client reads every pending commit first and works out the net change per file, then downloads and applies only final versions. Renames of files it already has are local moves. Up to 8 chunks download at once across files, while the files being downloaded take at most 32 MiB of memory together (a file that needs more is downloaded alone). Files may finish in any order, but they are applied to the vault one at a time. The last `seq` advances only once all of it is applied, so an interrupted pull starts again from the same commits and skips the files already done.
 - **Checkpoints:** every N commits (for example 500), or when the client chooses, it uploads an encrypted full snapshot `{seq, files:{path→fileVersion}}` to R2. A new device downloads the latest checkpoint and replays the commits after it.
 - **Rollback detection:** the client stores the highest `seq` it has seen and warns if the server later reports a lower head.
 
@@ -204,6 +204,7 @@ Changes are applied through the vault API (`vault.modifyBinary`, `vault.createBi
 ### 6.6 Mobile rules
 - No `fs`, `path`, `Buffer` or `crypto` imports from Node. A test or check script fails if the plugin, `crypto` or `protocol` sources (or the plugin bundle) import Node built-ins.
 - Hold at most one 4 MiB chunk in memory per upload slot.
+- Files being downloaded share 32 MiB, encrypted chunks included. A file that needs more is downloaded alone and holds the file plus at most 3 chunks.
 - Show progress for long first syncs.
 - The plugin runs only while the app is open, so sync on open and on resume.
 

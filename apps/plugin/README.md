@@ -130,8 +130,10 @@ runtime only connect those modules to Obsidian.
 - **Memory** (plan §6.6): Obsidian's mobile adapter has no ranged read, so a
   pushed file is in memory once; its chunks are views into it, and each upload
   slot (3) encrypts one chunk just before sending it. A pulled file is
-  assembled in one buffer (`src/sync/assemble.ts`). `src/sync/large-file.test.ts`
-  checks this with a 48 MiB file.
+  assembled in one buffer (`src/sync/assemble.ts`). Files pulled at the same
+  time share 32 MiB, and one that needs more is pulled alone, as the file plus
+  at most 3 encrypted chunks. `src/sync/large-file.test.ts` and
+  `src/sync/parallel-download.test.ts` check this.
 - **Crypto benchmark** (`ui/benchmark-modal.ts`): the command "Run crypto
   benchmark (debug)" runs `@privatesync/crypto`'s `runBenchmark()` and shows which
   Argon2 backend unlocking uses. See

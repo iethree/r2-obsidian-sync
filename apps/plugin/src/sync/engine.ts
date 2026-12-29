@@ -25,7 +25,8 @@ import {
   CheckpointWriter,
   DEFAULT_CHECKPOINT_INTERVAL,
 } from "./checkpoints.ts";
-import { downloadChunks } from "./assemble.ts";
+import { downloadBytes, downloadChunks } from "./assemble.ts";
+import { ApiChunkSource, type ChunkSource } from "./chunk-source.ts";
 import { encodeCommit, sha256Hex } from "./codec.ts";
 import {
   type ConflictResolver,
@@ -66,7 +67,7 @@ import {
   systemClock,
   type VaultAdapter,
 } from "./types.ts";
-import { chunked, mapLimit, Mutex } from "./util.ts";
+import { chunked, Limiter, mapLimit, Mutex } from "./util.ts";
 
 export interface SyncEngineOptions {
   vaultId: string;
@@ -76,8 +77,16 @@ export interface SyncEngineOptions {
   api: ApiClient;
   index: IndexStore;
   debounce?: Partial<DebounceOptions>;
-  /** Chunk uploads and downloads in flight at once. Default 3. */
+  /** Chunk uploads in flight at once. Default 3. */
   concurrency?: number;
+  /** Chunk downloads in flight at once, across all files. Default 8. */
+  downloadConcurrency?: number;
+  /**
+   * Most memory the files being downloaded may take together, encrypted
+   * chunks included. A file that needs more is downloaded alone. Default
+   * 32 MiB.
+   */
+  maxDownloadBytes?: number;
   /** Pad chunks to Padmé lengths (plan §3.5). Default off. */
   padme?: boolean;
   /** Paths the engine neither pushes nor applies (plan §6.4). */
@@ -161,6 +170,15 @@ const SAVE_EVERY_FILES = 32;
 const SAVE_EVERY_BYTES = 8 * 1024 * 1024;
 
 /**
+ * Files a pull works on at once, per download slot. More than one, so the
+ * slots stay busy while downloaded files wait for their turn to be written.
+ */
+const FILES_PER_DOWNLOAD_SLOT = 2;
+
+/** Thrown when applying a put turns out to need its content. */
+class ContentNeeded extends Error {}
+
+/**
  * How many times a remote put tries to merge after the local file changed
  * under it (a save during the download or the merge) before it settles for
  * a conflict copy, which does not touch the local file.
@@ -204,6 +222,10 @@ export class SyncEngine {
   private inflight: ChangeBatch | null = null;
   private halted: RollbackError | null = null;
   private closed = false;
+  /** Every chunk download goes through here, so they share one limit. */
+  private readonly chunks: ChunkSource;
+  /** Stops the downloads of the pull being applied. */
+  private stopDownloads: AbortController | null = null;
 
   private constructor(options: SyncEngineOptions) {
     this.o = {
@@ -214,6 +236,8 @@ export class SyncEngine {
       api: options.api,
       index: options.index,
       concurrency: options.concurrency ?? 3,
+      downloadConcurrency: options.downloadConcurrency ?? 8,
+      maxDownloadBytes: options.maxDownloadBytes ?? 32 * 1024 * 1024,
       padme: options.padme ?? false,
       isExcluded: options.isExcluded ?? (() => false),
       resolver: options.conflictResolver ?? mergeResolver(),
@@ -223,6 +247,11 @@ export class SyncEngine {
       maxBatchBytes: options.maxBatchBytes ?? 32 * 1024 * 1024,
       maxChangesPerCommit: options.maxChangesPerCommit ?? 500,
     };
+    this.chunks = new ApiChunkSource(
+      options.api,
+      options.vaultId,
+      this.o.downloadConcurrency,
+    );
     this.checkpoints = new CheckpointWriter({
       api: options.api,
       keys: options.keys,
@@ -329,10 +358,15 @@ export class SyncEngine {
     return this.mutex.idle();
   }
 
-  /** Stops the debounce timer. Pending changes stay in the index. */
+  /**
+   * Stops the debounce timer and any pull. Pending changes stay in the index.
+   * From here on the engine starts no new change to the vault and requests no
+   * new chunk; `idle` resolves once what was in flight has finished.
+   */
   close(): void {
     this.closed = true;
     this.queue.dispose();
+    this.stopDownloads?.abort(closedError());
   }
 
   // ------------------------------------------------------------- plumbing
@@ -518,7 +552,11 @@ export class SyncEngine {
   // file as it is now. Each records an echo first, so the vault event for the
   // engine's own change is dropped; a refused change takes its echo back,
   // and a user save is never mistaken for one because notifyChange compares
-  // hashes.
+  // hashes. Once the engine is closed they all throw instead.
+
+  private assertOpen(): void {
+    if (this.closed) throw closedError();
+  }
 
   /**
    * Writes `data` to `path` if the file still has the hash `expected` (`null`:
@@ -531,6 +569,7 @@ export class SyncEngine {
     data: Uint8Array,
     mtime?: number,
   ): Promise<LocalFile | null> {
+    this.assertOpen();
     const sha256 = sha256Hex(data);
     this.echoes.set(path, sha256);
     let st: FileStat | null;
@@ -554,6 +593,7 @@ export class SyncEngine {
 
   /** Deletes `path` if it still has the hash `expected`. False if it changed. */
   private async removeFile(path: string, expected: string): Promise<boolean> {
+    this.assertOpen();
     this.echoes.set(path, null);
     let deleted: boolean;
     try {
@@ -572,6 +612,7 @@ export class SyncEngine {
    * `to` afterwards.
    */
   private async moveFile(from: string, to: string): Promise<boolean> {
+    this.assertOpen();
     const key = renameKey(from, to);
     this.renameEchoes.add(key);
     try {
@@ -594,19 +635,14 @@ export class SyncEngine {
     }
   }
 
-  /** Downloads `v` on the first call and returns the same bytes after. */
-  private lazyDownload(v: SyncedVersion): () => Promise<Uint8Array> {
-    let data: Promise<Uint8Array> | undefined;
-    return () => (data ??= this.download(v));
-  }
-
   /** Downloads, decrypts and reassembles a version, checking size and hash. */
-  private async download(v: {
-    sha256: string;
-    size: number;
-    chunks: string[];
-  }) {
-    const data = await downloadChunks(this.o, v);
+  private async download(
+    v: { sha256: string; size: number; chunks: string[] },
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    const { keys, vaultId } = this.o;
+    const ctx = { chunks: this.chunks, keys, vaultId, signal };
+    const data = await downloadChunks(ctx, v);
     if (data.length !== v.size || sha256Hex(data) !== v.sha256) {
       throw new IntegrityError(`downloaded file does not match ${v.sha256}`);
     }
@@ -711,7 +747,7 @@ export class SyncEngine {
   /**
    * Applies a plan. Deletes and moves go first, so every put finds its path
    * as the server's state has it. Only the puts download anything, and each
-   * is independent of the others.
+   * is independent of the others, so they are downloaded several at once.
    */
   private async applyPlan(plan: PullPlan): Promise<void> {
     this.state.unfinished =
@@ -738,14 +774,67 @@ export class SyncEngine {
         else for (const move of steps) await this.applyMove(move);
         await applied();
       }
-      for (const put of plan.puts) {
-        await this.applyPut(put);
-        await applied(put.version.size);
-      }
+      await this.applyPuts(plan.puts, applied);
     } catch (e) {
       // Keep what was done, so the next pull does not do it again.
       await this.persist().catch(() => {});
       throw e;
+    }
+  }
+
+  /**
+   * Downloads several files at once and applies each when its content is
+   * there, in whatever order they finish.
+   *
+   * Applying runs one file at a time: the decision, the conflict handling,
+   * the write and the index save. So two files never pick the same conflict
+   * copy name or create the same folder at once, and a save always sees
+   * whole files. The first try has no content. If it turns out to be needed,
+   * the file is downloaded, and then decided again from the start.
+   *
+   * No deadlock: a file reserves all the memory it needs before its first
+   * request, and never waits for memory during its turn. A request slot is
+   * held only while its request runs.
+   *
+   * Once a file fails, the rest stop: requests already made finish, files
+   * that then have all their chunks are applied, and the first error is
+   * thrown. Nothing is in flight when this settles.
+   */
+  private async applyPuts(
+    puts: readonly PlannedPut[],
+    applied: (size: number) => Promise<void>,
+  ): Promise<void> {
+    this.assertOpen();
+    const stop = new AbortController();
+    this.stopDownloads = stop;
+    const { signal } = stop;
+    const turn = new Mutex();
+    const memory = new Limiter(this.o.maxDownloadBytes);
+    const apply = (put: PlannedPut, data: Uint8Array | null) =>
+      turn.run(async () => {
+        await this.applyPut(put, data);
+        await applied(put.version.size);
+      });
+    const files = FILES_PER_DOWNLOAD_SLOT * this.o.downloadConcurrency;
+    try {
+      await mapLimit(puts, files, async (put) => {
+        try {
+          if (signal.aborted) throw signal.reason;
+          try {
+            return await apply(put, null);
+          } catch (e) {
+            if (!(e instanceof ContentNeeded)) throw e;
+          }
+          await memory.run(downloadBytes(put.version), async () =>
+            apply(put, await this.download(put.version, signal)),
+          );
+        } catch (e) {
+          stop.abort(e);
+          throw e;
+        }
+      });
+    } finally {
+      this.stopDownloads = null;
     }
   }
 
@@ -767,14 +856,23 @@ export class SyncEngine {
    *
    * If the server's content did not change (a file only moved, or edited and
    * changed back), the local file is left alone, whatever it holds.
+   *
+   * `data` is the version's content. With `null`, this throws ContentNeeded
+   * if the content is needed, before it changes anything.
    */
-  private async applyPut(put: PlannedPut): Promise<void> {
+  private async applyPut(
+    put: PlannedPut,
+    data: Uint8Array | null,
+  ): Promise<void> {
     const { path, version } = put;
     const rec = this.files.get(path);
     if (rec?.syncedSha256 === version.sha256) {
       this.setSynced(rec, version);
     } else {
-      const remote = this.lazyDownload(version);
+      const remote = async () => {
+        if (!data) throw new ContentNeeded();
+        return data;
+      };
       for (let attempt = 0; ; attempt++) {
         checkAttempts(attempt, path);
         if (await this.tryApplyPut(put, remote, attempt)) break;
@@ -852,7 +950,8 @@ export class SyncEngine {
     synced: SyncedVersion | null,
     options: { remote: () => Promise<Uint8Array>; copyOnly: boolean },
   ): Promise<boolean> {
-    const { remote } = options;
+    // Either outcome needs it. First, so the resolver runs once per conflict.
+    const data = await options.remote();
     if (!options.copyOnly) {
       // The resolver needs the bytes, and the merge must replace exactly the
       // bytes it was given.
@@ -863,7 +962,7 @@ export class SyncEngine {
         local: current.data!,
         remote: {
           ...this.version(v),
-          load: remote,
+          load: async () => data,
           deviceId: origin.deviceId,
           ts: origin.ts,
         },
@@ -887,7 +986,6 @@ export class SyncEngine {
         return true;
       }
     }
-    const data = await remote();
     for (let attempt = 0; ; attempt++) {
       checkAttempts(attempt, path);
       const copyPath = await this.freeConflictPath(path, origin);
@@ -1354,6 +1452,10 @@ export class SyncEngine {
     }
     await this.persist();
   }
+}
+
+function closedError(): SyncError {
+  return new SyncError("sync was stopped");
 }
 
 function renameKey(from: string, to: string): string {

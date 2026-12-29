@@ -7,22 +7,24 @@ and a fake server.
 
 ## Pieces
 
-| File             | What it holds                                                                        |
-| ---------------- | ------------------------------------------------------------------------------------ |
-| `engine.ts`      | `SyncEngine`: change notifications, push, pull, apply, scan                          |
-| `pull-plan.ts`   | `PullPlanner`: pending commits folded into the net change per file                   |
-| `types.ts`       | `VaultAdapter`, `IndexStore`, `Clock` and the index records                          |
-| `api.ts`         | `ApiClient`: the vault routes of §5.1                                                |
-| `http-api.ts`    | `HttpApiClient`, over an injectable transport (`requestUrl` in the plugin, or fetch) |
-| `index-store.ts` | `IndexedDbIndexStore` (the plugin) and `MemoryIndexStore` (tests)                    |
-| `queue.ts`       | `ChangeQueue`: the debounce (2 s quiet, 30 s max wait)                               |
-| `codec.ts`       | Sealing and opening commits and checkpoints; SHA-256                                 |
-| `conflict.ts`    | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
-| `merge.ts`       | `mergeResolver`: the default, a three-way merge for text files                       |
-| `snapshot.ts`    | The server log as data: decrypted commits, files folded from a checkpoint            |
-| `checkpoints.ts` | `CheckpointWriter`: a checkpoint every N commits                                     |
-| `gc.ts`          | Retention policies, `planGc` (the dry run) and `runGc`                               |
-| `testing/`       | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
+| File              | What it holds                                                                        |
+| ----------------- | ------------------------------------------------------------------------------------ |
+| `engine.ts`       | `SyncEngine`: change notifications, push, pull, apply, scan                          |
+| `pull-plan.ts`    | `PullPlanner`: pending commits folded into the net change per file                   |
+| `types.ts`        | `VaultAdapter`, `IndexStore`, `Clock` and the index records                          |
+| `api.ts`          | `ApiClient`: the vault routes of §5.1                                                |
+| `http-api.ts`     | `HttpApiClient`, over an injectable transport (`requestUrl` in the plugin, or fetch) |
+| `index-store.ts`  | `IndexedDbIndexStore` (the plugin) and `MemoryIndexStore` (tests)                    |
+| `queue.ts`        | `ChangeQueue`: the debounce (2 s quiet, 30 s max wait)                               |
+| `codec.ts`        | Sealing and opening commits and checkpoints; SHA-256                                 |
+| `assemble.ts`     | Downloading a file's chunks into one buffer, and the memory that takes               |
+| `chunk-source.ts` | `ChunkSource`: every chunk download goes through it; one limit for all files         |
+| `conflict.ts`     | `ConflictResolver`, the keep-both resolver, conflict copy names                      |
+| `merge.ts`        | `mergeResolver`: the default, a three-way merge for text files                       |
+| `snapshot.ts`     | The server log as data: decrypted commits, files folded from a checkpoint            |
+| `checkpoints.ts`  | `CheckpointWriter`: a checkpoint every N commits                                     |
+| `gc.ts`           | Retention policies, `planGc` (the dry run) and `runGc`                               |
+| `testing/`        | `MemoryVault`, `FakeServer`, `ManualClock`, `TestDevice`                             |
 
 ## Wiring it up
 
@@ -84,8 +86,40 @@ The plan is then applied through the `VaultAdapter` in three steps:
 So a version that a later commit replaces is never downloaded, and neither is
 a file that ends up deleted.
 
+**Parallel downloads.** The puts download several files at once
+(`applyPuts`), within two limits that all files share:
+
+- **Requests:** 8 chunk downloads in flight (`downloadConcurrency`), at most 3
+  of them for one file. Uploads keep their own limit of 3 (`concurrency`).
+- **Memory:** 32 MiB (`maxDownloadBytes`), the size of a push batch. A file
+  counts as its own size plus its encrypted chunks in flight
+  (`downloadBytes`), from before its first request until it is written. A
+  file that needs more than the limit is downloaded alone, and so takes the
+  file plus 3 chunks, as in plan §6.6. In practice, notes reach 8 requests
+  and large attachments fewer. Settling a conflict adds the local file and
+  the merge base (text up to 2 MiB), for one file at a time.
+
+Files finish in any order, but they are applied one at a time: the decision,
+conflict handling, the guarded write and the index save. So two files cannot
+pick the same conflict copy name or create the same folder at once, and names
+that differ only in case are never written at the same moment. Each put is
+first tried without its content. If the content is needed, it is downloaded
+outside that turn, and the put is then decided again from the file as it is
+by then.
+
+A file reserves all its memory before its first request, and never waits for
+memory during its turn, so files cannot block each other. Memory is given out
+in order, so small files do not keep a large one waiting forever.
+
+When a file fails, the pull starts no more of them. Requests already made
+finish (or time out), files that then have all their chunks are applied, the
+index is saved, and the pull rejects with the first error. `close()` stops a
+pull too, but nothing more is written to the vault. Either way nothing is
+still running when the pull settles. The request timeout starts when a request
+gets its slot, not while it waits for one.
+
 **Interrupted pulls.** `lastSeq` moves only when the whole plan is applied. The
-index is saved every 32 files or 8 MiB, and when a pull fails. The next pull
+index is saved after every 32 files or 8 MiB applied, and when a pull fails. The next pull
 plans again from the same `lastSeq`. A record whose `syncedSeq` is after
 `lastSeq` was written by the interrupted pull, so that file is done. A file
 written but not yet in the index is recognised by its hash. A renamed file's
